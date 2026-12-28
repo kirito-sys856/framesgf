@@ -5,6 +5,7 @@ import type { TimelinePatch, TimelineState } from "./schemas/timeline.ts";
 import type { ResolvedAudioAsset, VideoAnalysis } from "./schemas/videoAnalysis.ts";
 import type { EditingSkillCard, SwipeEntry } from "./schemas/growth.ts";
 import type { SavedDirectorPlan } from "./schemas/director.ts";
+import type { AspectRatio } from "./schemas/common.ts";
 import type { StockMediaAsset } from "./schemas/media.ts";
 import { buildProxiedMediaUrl, stockMediaToClipParams } from "./schemas/media.ts";
 import { DEFAULT_TRACK_IDS, applyTimelinePatch, undoTimelinePatch } from "./core/patchEngine.ts";
@@ -56,6 +57,7 @@ export default function App() {
   const [sessionSong, setSessionSong] = useState<SessionSongAsset | null>(null);
   const [songMuted, setSongMuted] = useState(false);
   const [backdropMeta, setBackdropMeta] = useState<PreviewBackdropMeta | null>(null);
+  const [timelineAspectRatio, setTimelineAspectRatio] = useState<AspectRatio>("9:16");
   const [bgMedia, setBgMedia] = useState<SessionBgMedia | null>(null);
   const sessionSongUrlRef = useRef<string | null>(null);
   const bgMediaUrlRef = useRef<string | null>(null);
@@ -204,7 +206,8 @@ export default function App() {
       analyses,
       editingSkills,
       swipeEntries,
-      directorPlans
+      directorPlans,
+      timeline
     );
     const blob = new Blob([json], { type: "application/json" });
     const url = URL.createObjectURL(blob);
@@ -227,7 +230,8 @@ export default function App() {
       parsed.payload,
       editingSkills,
       swipeEntries,
-      directorPlans
+      directorPlans,
+      timeline
     );
     setTemplates(merged.templates);
     setBundles(merged.bundles);
@@ -235,6 +239,11 @@ export default function App() {
     setEditingSkills(merged.editingSkills);
     setSwipeEntries(merged.swipeEntries);
     setDirectorPlans(merged.directorPlans);
+    if (merged.restoredTimeline && merged.timeline) {
+      setTimeline(merged.timeline);
+      setUndoStack([]);
+      setRedoStack([]);
+    }
     const parts = [
       `${merged.addedTemplates} new template(s)`,
       `${merged.addedBundles} new bundle(s)`,
@@ -246,6 +255,7 @@ export default function App() {
     if (merged.addedSkills > 0) parts.push(`${merged.addedSkills} skill(s)`);
     if (merged.addedSwipe > 0) parts.push(`${merged.addedSwipe} swipe card(s)`);
     if (merged.addedPlans > 0) parts.push(`${merged.addedPlans} director plan(s)`);
+    if (merged.restoredTimeline) parts.push("timeline restored");
     return {
       ok: true,
       summary: `Imported ${parts.join(" · ")}.`,
@@ -619,6 +629,7 @@ export default function App() {
         handleClearSong();
         handleClearBgMedia();
         setBackdropMeta(null);
+        setTimelineAspectRatio("9:16");
       }
       setTimeline(nextState);
       setUndoStack([]);
@@ -764,6 +775,7 @@ export default function App() {
             songMuted={songMuted}
             backdropMeta={backdropMeta}
             bgMedia={bgMedia}
+            defaultAspectRatio={timelineAspectRatio}
             onAttachSongFile={handleAttachSongFile}
             onClearSong={handleClearSong}
             onToggleSongMute={() => setSongMuted((m) => !m)}
@@ -797,6 +809,7 @@ export default function App() {
             onLoadTimelineState={handleResetTimeline}
             onAttachSongFile={handleAttachSongFile}
             onSetBackdropMeta={setBackdropMeta}
+            onSetAspectRatio={setTimelineAspectRatio}
             onOpenTimeline={() => setActiveTab("timeline")}
             onOpenVault={() => setActiveTab("vault")}
           />

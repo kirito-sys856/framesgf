@@ -32,29 +32,60 @@ import {
   MIN_BEAT_GAP_MS,
   MIN_BPM,
   buildAudioSongProfileFromSamples,
+  cleanSongTitle,
   detectBeatMarkersMs,
   estimateBpmFromOnsets,
+  pickViralWindow,
   segmentSongSections,
 } from "./audioAnalyzer";
 import {
   buildStarterTimelineFromPlan,
+  expandSegmentsToBeatCuts,
   findBestBundleMatches,
   formatDirectorSheetMarkdown,
   validateVideoBlueprint,
 } from "./directorTools";
 import {
   CODEC_CANDIDATES,
+  EXPORT_PRESETS,
+  PARALLAX_ATMOSPHERE_MULTIPLIER,
+  PARALLAX_TEXT_MULTIPLIER,
   clampExportRange,
+  computeCrispBeatPop,
   computeEditorialFontSizePx,
+  computeKineticTextMotion,
+  computeParallaxLayers,
+  computeStillImageKenBurns,
   computeTextMotion,
+  computeTransitionOverlay,
+  computeWordEntryState,
   detectSupportedExportFormat,
+  formatCornerTrackLabel,
+  layoutStyledWords,
   mimeToExtension,
   parseExportClockInput,
+  resolveCuratedFontMeta,
   sanitizeExportFileName,
   wrapTextLines,
   wrapTextToFit,
 } from "./videoExporter";
-import { buildSegmentSearchQuery, validateProxyMediaUrl } from "./mediaKeywords";
+import {
+  CORE_EIGHT_PRESET_IDS,
+  TYPOGRAPHY_PRESETS,
+  loadFontReady,
+  resolveTypographyPreset,
+} from "./typographyPresets";
+import {
+  buildMoodFallbackQuery,
+  buildSegmentSearchQuery,
+  distributeAssetsRoundRobin,
+  groupClipsByUniqueQuery,
+  validateProxyMediaUrl,
+  validateUnsplashDownloadUrl,
+} from "./mediaKeywords";
+import { appendUnsplashUtm } from "../schemas/media";
+import { createUnsplashRateLimiter } from "../../server/routes/media";
+import { collectExportSfxCues, dbToLinearGain } from "./sfxAudioMath";
 import type { TimelinePatch, TimelineState } from "../schemas/timeline";
 import type { GeminiVideoAnalysisPayload, VideoLocalStats } from "../schemas/videoAnalysis";
 
@@ -699,8 +730,9 @@ test("Song Director audio analyzer clamps BPM, enforces beat spacing, segments c
     ];
     const nextTl = buildStarterTimelineFromPlan(lockedTl, plan, bundle, dummyTpl);
     assert.equal(nextTl.durationMs, profile.durationMs);
+    assert.equal(nextTl.audioOffsetMs, 0);
     assert.equal(nextTl.tracks[1].clips[0].id, "locked_txt"); // Locked track untouched
-    assert.ok(nextTl.tracks[0].clips.length === validated.blueprint.segments.length);
+    assert.ok(nextTl.tracks[0].clips.length >= validated.blueprint.segments.length);
 
     // Optional Vault JSON Export/Import round-trip for directorPlans
     const exported = serializeVaultExport(dummyTpl, [bundle], [], [], [], [plan]);
@@ -891,4 +923,662 @@ test("mediaKeywords cleans visualConcept queries and enforces strict proxy CDN a
   assert.equal(validateProxyMediaUrl("javascript:alert(1)").ok, false);
   assert.equal(validateProxyMediaUrl("data:image/png;base64,abc").ok, false);
   assert.equal(validateProxyMediaUrl("").ok, false);
+});
+
+test("cleanSongTitle strips download noise, extensions, underscores, and repeated hyphens", () => {
+  assert.equal(
+    cleanSongTitle("Midnight_Drive__--_Official_Video_(vidssave.com).mp3"),
+    "Midnight Drive"
+  );
+  assert.equal(
+    cleanSongTitle("Luna - After Hours [y2mate.is] [Official Lyric Video] [abc123XYZ_].m4a"),
+    "Luna - After Hours"
+  );
+  assert.equal(
+    cleanSongTitle("vidssave_Neon__Echoes---Lyric Video--HD.wav"),
+    "Neon Echoes"
+  );
+  assert.equal(cleanSongTitle("(official audio).mp3"), "Untitled Track");
+});
+
+test("pickViralWindow selects a loud build-to-drop section over a quiet intro and handles full track", () => {
+  // 120s track: quiet intro (0-30s), verse (30-50s), build (50-60s), loud drop (60-90s), outro (90-120s)
+  const energyBuckets = Array.from({ length: 120 }, (_, s) => {
+    if (s < 30) return 0.15;
+    if (s < 50) return 0.42;
+    if (s < 60) return 0.68;
+    if (s < 90) return 0.96;
+    return 0.25;
+  });
+  // Dense beats in build+drop (50-90s), sparse in intro
+  const beatMarkersMs: number[] = [
+    5_000, 15_000, 25_000,
+    ...Array.from({ length: 40 }, (_, i) => 52_000 + i * 950),
+    98_000, 108_000,
+  ];
+  const profile = {
+    fileName: "anthem.mp3",
+    durationMs: 120_000,
+    estimatedBpm: 126,
+    bpmConfidence: 0.9,
+    energyBuckets,
+    sections: [
+      { id: "s1", role: "intro" as const, startMs: 0, endMs: 30_000, avgEnergy: 0.15 },
+      { id: "s2", role: "verse" as const, startMs: 30_000, endMs: 50_000, avgEnergy: 0.42 },
+      { id: "s3", role: "build" as const, startMs: 50_000, endMs: 60_000, avgEnergy: 0.68 },
+      { id: "s4", role: "drop" as const, startMs: 60_000, endMs: 90_000, avgEnergy: 0.96 },
+      { id: "s5", role: "outro" as const, startMs: 90_000, endMs: 120_000, avgEnergy: 0.25 },
+    ],
+    beatMarkersMs,
+  };
+
+  const win30 = pickViralWindow(profile, 30_000);
+  assert.equal(win30.endMs - win30.startMs, 30_000);
+  assert.ok(win30.startMs >= 48_000 && win30.startMs <= 62_000, `Expected window near drop (48-62s), got ${win30.startMs}ms`);
+  assert.ok(win30.reason.toLowerCase().includes("drop"), `Expected drop reason, got "${win30.reason}"`);
+
+  // Target >= duration returns full track cleanly
+  const winFull = pickViralWindow(profile, 180_000);
+  assert.equal(winFull.startMs, 0);
+  assert.equal(winFull.endMs, 120_000);
+});
+
+test("expandSegmentsToBeatCuts splits long segments by role pacing and normalizes to 0ms", () => {
+  const windowStartMs = 42_000;
+  const windowEndMs = 72_000;
+  const beatMarkersMs = Array.from({ length: 60 }, (_, i) => 42_000 + i * 500);
+  const segments = [
+    {
+      startMs: 42_000,
+      endMs: 48_000,
+      role: "intro" as const,
+      visualConcept: "Opening silhouette",
+      onScreenText: "WAIT FOR IT",
+      typographyStyle: "Editorial Sans",
+      transitionIn: "fade",
+      sfxCue: "riser",
+      energyNote: "low",
+    },
+    {
+      startMs: 48_000,
+      endMs: 56_000,
+      role: "build" as const,
+      visualConcept: "Fast street approach",
+      onScreenText: "NO TURNING BACK",
+      typographyStyle: "Editorial Sans",
+      transitionIn: "whoosh",
+      sfxCue: "whoosh",
+      energyNote: "rising",
+    },
+    {
+      startMs: 56_000,
+      endMs: 72_000,
+      role: "drop" as const,
+      visualConcept: "Neon strobe montage",
+      onScreenText: "OWN THE NIGHT",
+      typographyStyle: "Display Bold",
+      transitionIn: "flash",
+      sfxCue: "impact",
+      energyNote: "peak",
+    },
+  ];
+
+  const cuts = expandSegmentsToBeatCuts(segments, beatMarkersMs, windowStartMs, windowEndMs);
+  assert.ok(cuts.length >= 14, `Expected >=14 beat-synced cuts for 30s Reel, got ${cuts.length}`);
+  assert.equal(cuts[0].startMs, 0);
+  assert.equal(cuts[cuts.length - 1].endMs, 30_000);
+
+  // Verify contiguity and role pacing bounds
+  for (let i = 0; i < cuts.length; i++) {
+    const dur = cuts[i].endMs - cuts[i].startMs;
+    if (i > 0) assert.equal(cuts[i].startMs, cuts[i - 1].endMs);
+    if (cuts[i].role === "drop") {
+      assert.ok(dur >= 700 && dur <= 1_600, `Drop cut ${i} duration ${dur}ms out of band`);
+    } else if (cuts[i].role === "build" || cuts[i].role === "verse") {
+      assert.ok(dur >= 1_400 && dur <= 2_900, `Build/verse cut ${i} duration ${dur}ms out of band`);
+    } else {
+      assert.ok(dur >= 2_000 && dur <= 3_600, `Intro/outro cut ${i} duration ${dur}ms out of band`);
+    }
+  }
+
+  // Verify buildStarterTimelineFromPlan sets durationMs=30s and audioOffsetMs=42s
+  const plan = {
+    id: "plan_viral_30s",
+    createdAt: new Date().toISOString(),
+    songTitle: "Midnight Drive",
+    vibeOverride: "auto" as const,
+    bundleId: "bnd_1",
+    bundleName: "Amber Noir",
+    targetAspectRatio: "9:16" as const,
+    targetDurationMs: 30_000,
+    windowStartMs,
+    windowEndMs,
+    audioOffsetMs: windowStartMs,
+    audioProfile: {
+      fileName: "Midnight_Drive_vidssave.mp3",
+      durationMs: 201_000,
+      estimatedBpm: 120,
+      bpmConfidence: 0.9,
+      energyBuckets: new Array(201).fill(0.5),
+      sections: [],
+      beatMarkersMs,
+    },
+    blueprint: {
+      title: "Midnight Viral Cut",
+      styleDirection: "Warm amber street cuts.",
+      colorStrategy: "Amber peaks on drop.",
+      pacingRule: "Fast beat cuts on drop.",
+      whyStyleFits: "Fits 120 BPM.",
+      hookPlan: "0-3s neon silhouette hook.",
+      segments,
+      cutMomentsMs: [48_000, 56_000, 62_000],
+    },
+  };
+
+  const tl = buildStarterTimelineFromPlan(createDefaultTimelineState(10_000), plan, undefined, []);
+  assert.equal(tl.durationMs, 30_000);
+  assert.equal(tl.audioOffsetMs, 42_000);
+  assert.equal(tl.tracks[0].clips.length, cuts.length);
+  assert.equal(tl.tracks[0].clips[0].startMs, 0);
+  assert.equal(tl.tracks[0].clips[tl.tracks[0].clips.length - 1].endMs, 30_000);
+  // Generated text clips should carry kinetic animationStyle & curated fontFamilyGuess and persist >4s when segment is longer
+  const textClips = tl.tracks.find((t) => t.kind === "text")?.clips ?? [];
+  assert.ok(textClips.length >= 2);
+  assert.ok(textClips.every((c) => typeof c.params.animationStyle === "string"));
+  assert.ok(textClips.every((c) => typeof c.params.fontFamilyGuess === "string"));
+  const dropText = textClips.find((c) => c.params.role === "drop");
+  assert.ok(dropText && dropText.endMs - dropText.startMs >= 7_000, "Drop text clip should remain visible across segment");
+});
+
+test("Step 2 mood keyword sanitization strips off-vibe literal nouns unless explicitly allowed", () => {
+  const sanitized = buildSegmentSearchQuery(
+    "Singer with microphone on concert stage under amber rain lights",
+    ["moody"]
+  );
+  for (const banned of ["singer", "microphone", "concert", "stage", "camera"]) {
+    assert.ok(!sanitized.includes(banned), `Expected "${banned}" stripped from "${sanitized}"`);
+  }
+  assert.ok(sanitized.includes("amber") && sanitized.includes("rain"));
+
+  const allowed = buildSegmentSearchQuery(
+    "Singer with microphone on stage",
+    [],
+    "night street lighting",
+    { allowLiteralNouns: true }
+  );
+  assert.ok(allowed.includes("singer") && allowed.includes("microphone"));
+
+  const fb = buildMoodFallbackQuery(["dark"], 1);
+  assert.ok(fb.length > 0 && fb.split(/\s+/).length <= 4);
+  assert.ok(!/microphone|concert|singer|camera/.test(fb));
+});
+
+test("Step 2 batched Auto-Fill groups 20 beat-synced cuts into 3 unique queries and distributes round-robin without early repeats", () => {
+  const concepts = [
+    "Wet neon alley reflections",
+    "Silhouettes crossing fog bridge",
+    "Fast city taillights night highway",
+  ];
+  const clips = Array.from({ length: 20 }, (_, i) => ({
+    id: `clip_${i}`,
+    label: `Cut ${i + 1}`,
+    params: { note: concepts[i % concepts.length] },
+  }));
+
+  const groups = groupClipsByUniqueQuery(clips, ["moody"]);
+  assert.equal(groups.length, 3, `Expected 3 batched queries for 20 sub-cuts, got ${groups.length}`);
+  assert.equal(
+    groups.reduce((sum, g) => sum + g.clipIds.length, 0),
+    20
+  );
+
+  // 15 unique candidates distributed across 7 clips -> zero duplicates
+  const pool = Array.from({ length: 15 }, (_, i) => ({ id: `asset_${i}` }));
+  const used = new Set<string>();
+  const batchA = distributeAssetsRoundRobin(groups[0].clipIds, pool, used);
+  const batchB = distributeAssetsRoundRobin(groups[1].clipIds, pool, used);
+  const firstTwelveIds = [...batchA, ...batchB].slice(0, 12).map((a) => a.asset.id);
+  assert.equal(new Set(firstTwelveIds).size, 12, "Expected distinct unused assets across first 12 cuts");
+});
+
+test("Step 2 Unsplash rate-limit guard, download_location validator, and UTM helper enforce safety", () => {
+  const limiter = createUnsplashRateLimiter(45, 5);
+  const t0 = 1_700_000_000_000;
+
+  assert.equal(limiter.canRequest(t0).allowed, true);
+  // 1. Respect X-Ratelimit-Remaining reserve buffer (<= 5)
+  limiter.recordRequest("5", 200, t0);
+  assert.equal(limiter.canRequest(t0 + 1_000).allowed, false);
+
+  // 2. Rolling 1-hour counter hits cap at 45
+  const capLimiter = createUnsplashRateLimiter(45, 5);
+  for (let i = 0; i < 45; i++) {
+    assert.equal(capLimiter.canRequest(t0 + i * 1_000).allowed, true);
+    capLimiter.recordRequest("49", 200, t0 + i * 1_000);
+  }
+  assert.equal(capLimiter.canRequest(t0 + 46_000).allowed, false);
+  // Allowed again once window rolls past 1 hour
+  assert.equal(capLimiter.canRequest(t0 + 60 * 60_000 + 10_000).allowed, true);
+
+  // 3. 429 triggers cooldown immediately
+  const coolLimiter = createUnsplashRateLimiter(45, 5);
+  coolLimiter.recordRequest(null, 429, t0);
+  assert.equal(coolLimiter.canRequest(t0 + 60_000).allowed, false);
+  assert.equal(coolLimiter.canRequest(t0 + 16 * 60_000).allowed, true);
+
+  // 4. download_location strict host/path validation
+  assert.equal(
+    validateUnsplashDownloadUrl("https://api.unsplash.com/photos/abc123/download?ixid=xyz").ok,
+    true
+  );
+  assert.equal(validateUnsplashDownloadUrl("https://evil.com/photos/abc/download").ok, false);
+  assert.equal(validateUnsplashDownloadUrl("https://api.unsplash.com/users/foo").ok, false);
+  assert.equal(validateUnsplashDownloadUrl("http://api.unsplash.com/photos/abc/download").ok, false);
+  assert.equal(validateUnsplashDownloadUrl("https://user:pass@api.unsplash.com/photos/abc").ok, false);
+
+  // 5. UTM referral params appended only to unsplash.com URLs
+  const withUtm = appendUnsplashUtm("https://unsplash.com/@creator");
+  assert.ok(withUtm.includes("utm_source=FrameVault") && withUtm.includes("utm_medium=referral"));
+  assert.equal(appendUnsplashUtm("https://example.com/photo"), "https://example.com/photo");
+});
+
+test("Step 2 4:5 export preset, curated font pairings, Ken Burns overscale, and transitions work cleanly", () => {
+  assert.deepEqual(
+    { width: EXPORT_PRESETS["4:5"].width, height: EXPORT_PRESETS["4:5"].height },
+    { width: 720, height: 900 }
+  );
+
+  assert.equal(resolveCuratedFontMeta("Playfair Editorial", "intro").primary, "Instrument Serif");
+  assert.equal(resolveCuratedFontMeta("Montserrat", "drop").primary, "Montserrat");
+  assert.equal(resolveCuratedFontMeta("IBM Plex Mono", "verse").isMono, true);
+
+  const clip = {
+    id: "v1",
+    trackId: "trk_video",
+    label: "Cut 1",
+    startMs: 0,
+    endMs: 2_000,
+    lockedFields: [],
+    fieldSource: {},
+    params: { subCutIndex: 1 },
+  };
+  for (let ms = 0; ms <= 2_000; ms += 500) {
+    const kb = computeStillImageKenBurns(clip, ms, ms === 1_000 ? 0.9 : 0, 1);
+    const minSafe = 1 + Math.max(Math.abs(kb.txRatio), Math.abs(kb.tyRatio)) * 2;
+    assert.ok(kb.scale >= minSafe, `Ken Burns scale ${kb.scale} too small for offset at ${ms}ms`);
+  }
+
+  const flash = computeTransitionOverlay(
+    { ...clip, id: "t1", trackId: "trk_transition", startMs: 0, endMs: 300, params: { type: "flash-cut" } },
+    150
+  );
+  assert.ok(flash && flash.opacity > 0.2 && flash.zoomPunchScale > 1.02);
+});
+
+test("Step 2B typography presets, resolver, loadFontReady, and track label cleaner work deterministically", async () => {
+  const hex6 = /^#[0-9A-Fa-f]{6}$/;
+  const allIds = [...CORE_EIGHT_PRESET_IDS, "editorial-noir"] as const;
+  assert.equal(CORE_EIGHT_PRESET_IDS.length, 8);
+
+  for (const id of allIds) {
+    const preset = TYPOGRAPHY_PRESETS[id];
+    assert.ok(preset, `Missing preset "${id}"`);
+    assert.ok(preset.fontFamily.trim().length > 0, `Preset "${id}" missing fontFamily`);
+    assert.ok(preset.weight > 0, `Preset "${id}" must have positive weight`);
+    assert.match(preset.fillHex, hex6, `Preset "${id}" invalid fillHex ${preset.fillHex}`);
+    assert.match(preset.accentHex, hex6, `Preset "${id}" invalid accentHex ${preset.accentHex}`);
+  }
+
+  assert.equal(resolveTypographyPreset("orange-kinetic").id, "orange-kinetic");
+  assert.equal(resolveTypographyPreset("yellow story bold").id, "yellow-story");
+  assert.equal(resolveTypographyPreset("airy spotify lyric").id, "airy-spotify");
+  assert.equal(resolveTypographyPreset("luxury noir", "Cinzel").id, "noir-cinzel");
+  assert.equal(resolveTypographyPreset("terminal typewriter", "IBM Plex Mono").id, "dark-ui-code");
+  assert.equal(resolveTypographyPreset("retro win95 pixel", "Silkscreen").id, "win95-bitmap");
+  assert.equal(resolveTypographyPreset("acid lime", "Barlow Condensed").id, "phosphor-lime");
+  assert.equal(resolveTypographyPreset("flipnote comic", "Permanent Marker").id, "flipnote-comic");
+  assert.equal(resolveTypographyPreset("unknown vibe", "Unknown Font").id, "editorial-noir");
+  assert.equal(resolveTypographyPreset().id, "editorial-noir");
+
+  // Must resolve safely in Node without DOM / document.fonts hanging
+  await loadFontReady("Montserrat", 900, 100);
+
+  // formatCornerTrackLabel strips download noise, extensions, brackets, and underscores
+  assert.equal(
+    formatCornerTrackLabel("Midnight_Drive__vidssave.com_(Official_Video).mp3"),
+    "Midnight Drive"
+  );
+  assert.equal(
+    formatCornerTrackLabel("After Hours [y2mate.is] [Lyric Video].m4a"),
+    "After Hours"
+  );
+});
+
+test("Step 3 layoutStyledWords prevents mixed-font word collision and preserves italic buffer", () => {
+  const fontSizePx = 50;
+  // Simulate worst-case Canvas returning tiny/zero spaceWidth for italic serif + sans mix
+  const layout = layoutStyledWords({
+    words: [
+      { text: "It", fontSpec: '700 50px "Plus Jakarta Sans"', isItalic: false },
+      { text: "is", fontSpec: '700 50px "Plus Jakarta Sans"', isItalic: false },
+      { text: "over", fontSpec: 'italic 400 56px "Instrument Serif"', isItalic: true, isAccent: true },
+      { text: "now", fontSpec: '700 50px "Plus Jakarta Sans"', isItalic: false },
+    ],
+    fontSizePx,
+    extraTrackingPx: 0,
+    measureWord: (word, spec) => word.length * (spec.includes("italic") ? 26 : 28),
+    measureSpace: () => 2, // intentionally too tiny; helper must enforce >= 0.28 * fontSizePx
+  });
+
+  assert.equal(layout.words.length, 4);
+  const minSpacePx = fontSizePx * 0.28;
+  const italicBufferPx = fontSizePx * 0.08;
+
+  for (let i = 0; i < layout.words.length - 1; i++) {
+    const cur = layout.words[i];
+    const next = layout.words[i + 1];
+    const actualGap = next.x - (cur.x + cur.widthPx);
+    assert.ok(
+      actualGap >= minSpacePx - 0.001,
+      `Gap after "${cur.text}" was ${actualGap.toFixed(2)}px, expected >= ${minSpacePx}px`
+    );
+    if (cur.isItalic) {
+      assert.ok(
+        actualGap >= minSpacePx + italicBufferPx - 0.001,
+        `Italic word "${cur.text}" gap ${actualGap.toFixed(2)}px missing trailing italic buffer`
+      );
+    }
+  }
+  assert.ok(layout.words[3].gapAfterPx === 0, "Last word should have zero trailing gap");
+  assert.ok(layout.totalWidthPx > 0);
+});
+
+test("Step 3 parallax drift multipliers (1.0 / 1.9 / -0.45) and bold kinetic motion work cleanly", () => {
+  const cutA = {
+    id: "v0",
+    trackId: "trk_video",
+    label: "Cut 1",
+    startMs: 0,
+    endMs: 2_000,
+    lockedFields: [],
+    fieldSource: {},
+    params: { subCutIndex: 0 },
+  };
+  const cutB = { ...cutA, id: "v1", params: { subCutIndex: 1 } };
+
+  const pStartA = computeParallaxLayers({
+    clip: cutA,
+    playheadMs: 0,
+    beatPulse: 0,
+    clipIndex: 0,
+    widthPx: 720,
+    heightPx: 1280,
+  });
+  const pEndA = computeParallaxLayers({
+    clip: cutA,
+    playheadMs: 2_000,
+    beatPulse: 0,
+    clipIndex: 0,
+    widthPx: 720,
+    heightPx: 1280,
+  });
+  const pStartB = computeParallaxLayers({
+    clip: cutB,
+    playheadMs: 0,
+    beatPulse: 0,
+    clipIndex: 1,
+    widthPx: 720,
+    heightPx: 1280,
+  });
+
+  // Layer 1 starts with safe overscan (>= 1.06 and >= edge-safe minimum for ±28px pan) and pushes to 1.20 on cut 0
+  const minSafeStart = 1 + Math.max(Math.abs(pStartA.bg.txRatio), Math.abs(pStartA.bg.tyRatio)) * 2;
+  assert.ok(pStartA.bg.scale >= Math.max(1.06, minSafeStart) && pStartA.bg.scale <= 1.1);
+  assert.ok(pEndA.bg.scale >= 1.199 && pEndA.bg.scale <= 1.21);
+  assert.ok(Math.sign(pStartA.bg.xPx) === -Math.sign(pStartB.bg.xPx), "Consecutive cuts should alternate pan direction");
+
+  // Layer 2 atmosphere drifts at exactly 1.9x Layer 1
+  assert.ok(
+    Math.abs(pEndA.atmosphere.xPx - pEndA.bg.xPx * PARALLAX_ATMOSPHERE_MULTIPLIER) < 0.001
+  );
+  assert.ok(
+    Math.abs(pEndA.atmosphere.yPx - pEndA.bg.yPx * PARALLAX_ATMOSPHERE_MULTIPLIER) < 0.001
+  );
+
+  // Layer 3 text counter-drifts at -0.45x opposite Layer 1 (within safe margins)
+  assert.ok(
+    Math.abs(pEndA.text.xPx - pEndA.bg.xPx * PARALLAX_TEXT_MULTIPLIER) < 0.001
+  );
+  assert.ok(
+    Math.abs(pEndA.text.yPx - pEndA.bg.yPx * PARALLAX_TEXT_MULTIPLIER) < 0.001
+  );
+
+  // Beat micro-zoom adds +0.025
+  const pBeat = computeParallaxLayers({
+    clip: cutA,
+    playheadMs: 0,
+    beatPulse: 1,
+    clipIndex: 0,
+    widthPx: 720,
+    heightPx: 1280,
+  });
+  assert.ok(Math.abs(pBeat.bg.scale - (pStartA.bg.scale + 0.025)) < 0.001);
+
+  // Kinetic motion: entry (0..650ms), hold sway + tracking spread, crisp 180ms beat pop, exit (last 380ms)
+  const kStart = computeKineticTextMotion(1000, 1000, 8000, [3000]);
+  const kMid = computeKineticTextMotion(3000, 1000, 8000, [3000]);
+  const kAfterBeat = computeKineticTextMotion(3220, 1000, 8000, [3000]);
+  const kEnd = computeKineticTextMotion(7950, 1000, 8000, [3000]);
+
+  assert.equal(kStart.opacity, 0);
+  assert.ok(kStart.translateYPx >= 25.9 && kStart.scale >= 1.119);
+  assert.ok(kMid.beatScale >= 1.054 && kMid.beatScale <= 1.056, "Exact beat hit should pop to ~1.055");
+  assert.equal(kAfterBeat.beatScale, 1, "Beat pop should decay cleanly after 180ms");
+  assert.ok(kMid.trackingSpreadPx > 0.5 && kMid.trackingSpreadPx < 3.5);
+  assert.ok(kEnd.opacity < 0.3 && kEnd.translateYPx < -5);
+  assert.equal(computeKineticTextMotion(8000, 1000, 8000, [3000]).opacity, 0);
+  assert.equal(computeCrispBeatPop(3000, [3000]), 1);
+  assert.equal(computeCrispBeatPop(3190, [3000]), 0);
+
+  // Staggered word entry: word 0 starts earlier than word 2
+  const w0 = computeWordEntryState(180, 0, 3, 4000);
+  const w2 = computeWordEntryState(180, 2, 3, 4000);
+  assert.ok(w0.opacity > w2.opacity, "Words should stagger sequentially during entry");
+});
+
+test("Step 4 Vault JSON preserves timeline audioOffsetMs, strips blob URLs, keeps lockedFields, and stays backward-compatible", () => {
+  const tl: TimelineState = {
+    ...createDefaultTimelineState(30_000),
+    revision: 7,
+    audioOffsetMs: 43_250,
+    tracks: [
+      {
+        id: "trk_sfx",
+        kind: "sfx",
+        name: "Audio & SFX",
+        locked: false,
+        muted: false,
+        clips: [
+          {
+            id: "sfx_1",
+            trackId: "trk_sfx",
+            label: "Drop Impact",
+            startMs: 5_000,
+            endMs: 5_600,
+            lockedFields: [],
+            fieldSource: {},
+            params: { category: "impact", volumeDb: -4 },
+            resolvedAsset: {
+              assetId: "local_sfx_1",
+              title: "sub-hit.wav",
+              provider: "local",
+              license: "User Local File",
+              attribution: "Local Upload",
+              previewUrl: "blob:http://localhost:3000/ephemeral-sfx-id",
+            },
+          },
+        ],
+      },
+    ],
+  };
+
+  // Round-trip export -> parse -> merge with existing locked clip preserves locks & strips blob URL
+  const exportedJson = serializeVaultExport([], [], [], [], [], [], tl);
+  const parsed = parseVaultImport(exportedJson);
+  assert.equal(parsed.ok, true);
+  if (!parsed.ok) return;
+
+  assert.equal(parsed.payload.schemaVersion, "2.0.0");
+  assert.equal(parsed.payload.timeline?.audioOffsetMs, 43_250);
+  assert.equal(parsed.payload.timeline?.tracks[0]?.clips[0]?.resolvedAsset?.previewUrl, "");
+  assert.equal(parsed.payload.timeline?.tracks[0]?.clips[0]?.resolvedAsset?.title, "sub-hit.wav");
+
+  const existingLockedTl: TimelineState = {
+    ...createDefaultTimelineState(15_000),
+    revision: 2,
+    tracks: [
+      {
+        id: "trk_sfx",
+        kind: "sfx",
+        name: "Audio & SFX",
+        locked: false,
+        muted: false,
+        clips: [
+          {
+            id: "sfx_1",
+            trackId: "trk_sfx",
+            label: "User Locked Hit",
+            startMs: 5_000,
+            endMs: 5_600,
+            lockedFields: ["label"],
+            fieldSource: { label: "user" },
+            params: { category: "impact", volumeDb: -6 },
+          },
+        ],
+      },
+    ],
+  };
+
+  const mergedWithTl = mergeVaultData([], [], [], parsed.payload, [], [], [], existingLockedTl);
+  assert.equal(mergedWithTl.restoredTimeline, true);
+  assert.equal(mergedWithTl.timeline?.audioOffsetMs, 43_250);
+  assert.equal(mergedWithTl.timeline?.tracks[0]?.clips[0]?.label, "User Locked Hit");
+
+  // Backward-compatible v2.0.0 payload without timeline field
+  const legacyJson = JSON.stringify({
+    format: "framevault-vault",
+    schemaVersion: "2.0.0",
+    exportedAt: "2026-01-01T00:00:00.000Z",
+    templates: [],
+    bundles: [],
+    analyses: [],
+  });
+  const legacyParsed = parseVaultImport(legacyJson);
+  assert.equal(legacyParsed.ok, true);
+  if (!legacyParsed.ok) return;
+  assert.equal(legacyParsed.payload.timeline, undefined);
+  const legacyMerged = mergeVaultData([], [], [], legacyParsed.payload, [], [], [], existingLockedTl);
+  assert.equal(legacyMerged.restoredTimeline, false);
+  assert.equal(legacyMerged.timeline?.tracks[0]?.clips[0]?.label, "User Locked Hit");
+});
+
+test("Step 4 collectExportSfxCues respects export bounds, mute flags, and sfxAudioMath gains", () => {
+  const tl: TimelineState = {
+    id: "tl_test",
+    revision: 1,
+    durationMs: 12_000,
+    audioOffsetMs: 10_000,
+    tracks: [
+      {
+        id: "trk_sfx",
+        kind: "sfx",
+        name: "SFX",
+        locked: false,
+        muted: false,
+        clips: [
+          {
+            id: "early",
+            trackId: "trk_sfx",
+            label: "Click Early",
+            startMs: 500,
+            endMs: 700,
+            lockedFields: [],
+            fieldSource: {},
+            params: { category: "click" },
+          },
+          {
+            id: "in_range_riser",
+            trackId: "trk_sfx",
+            label: "Riser",
+            startMs: 4_500,
+            endMs: 6_500,
+            lockedFields: [],
+            fieldSource: {},
+            params: { category: "riser", volumeDb: 0, intensity: 0.8 },
+          },
+          {
+            id: "in_range_whoosh",
+            trackId: "trk_sfx",
+            label: "Whoosh",
+            startMs: 2_000,
+            endMs: 2_500,
+            lockedFields: [],
+            fieldSource: {},
+            params: { category: "whoosh", volumeDb: -6, intensity: 0.7 },
+          },
+          {
+            id: "muted_clip",
+            trackId: "trk_sfx",
+            label: "Impact Muted",
+            startMs: 3_000,
+            endMs: 3_500,
+            lockedFields: [],
+            fieldSource: {},
+            params: { category: "impact", muted: true },
+          },
+          {
+            id: "at_end_boundary",
+            trackId: "trk_sfx",
+            label: "Outside End",
+            startMs: 6_000,
+            endMs: 6_400,
+            lockedFields: [],
+            fieldSource: {},
+            params: { category: "chime" },
+          },
+        ],
+      },
+      {
+        id: "trk_audio_muted",
+        kind: "audio",
+        name: "Muted Audio",
+        locked: false,
+        muted: true,
+        clips: [
+          {
+            id: "muted_track_cue",
+            trackId: "trk_audio_muted",
+            label: "Click Track Muted",
+            startMs: 2_500,
+            endMs: 2_700,
+            lockedFields: [],
+            fieldSource: {},
+            params: { category: "click" },
+          },
+        ],
+      },
+    ],
+  };
+
+  const cues = collectExportSfxCues(tl, 1_500, 6_000);
+  assert.deepEqual(
+    cues.map((c) => c.clipId),
+    ["in_range_whoosh", "in_range_riser"]
+  );
+  assert.equal(cues[0].delaySec, 0.5);
+  assert.equal(cues[0].linearGain, dbToLinearGain(-6, 0.7));
+  assert.equal(cues[1].delaySec, 3);
+  // 4500..6500 clamped to rangeEnd 6000 => 1500ms duration
+  assert.equal(cues[1].params.durationMs, 1500);
+  assert.equal(cues[1].linearGain, dbToLinearGain(0, 0.8));
 });

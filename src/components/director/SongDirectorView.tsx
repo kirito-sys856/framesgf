@@ -11,7 +11,7 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
-import { analyzeLocalAudioFile } from "../../core/audioAnalyzer.ts";
+import { analyzeLocalAudioFile, cleanSongTitle, pickViralWindow } from "../../core/audioAnalyzer.ts";
 import {
   buildBundleStyleDna,
   buildStarterTimelineFromPlan,
@@ -27,8 +27,10 @@ import type {
   AudioSongProfile,
   SavedDirectorPlan,
   SongSectionRole,
+  TargetReelDuration,
   VibeOverride,
 } from "../../schemas/director.ts";
+import type { AspectRatio } from "../../schemas/common.ts";
 import type { PairedBundle, TemplateItem } from "../../schemas/template.ts";
 import type { TimelineState } from "../../schemas/timeline.ts";
 
@@ -43,6 +45,7 @@ interface SongDirectorViewProps {
   onLoadTimelineState: (nextState: TimelineState, options?: { preserveSong?: boolean }) => void;
   onAttachSongFile: (file: File) => void;
   onSetBackdropMeta: (meta: PreviewBackdropMeta | null) => void;
+  onSetAspectRatio?: (ratio: AspectRatio) => void;
   onOpenTimeline: () => void;
   onOpenVault: () => void;
 }
@@ -54,6 +57,15 @@ const VIBE_OPTIONS: Array<{ value: VibeOverride; label: string }> = [
   { value: "warm/nostalgic", label: "Warm / Nostalgic" },
   { value: "clean/editorial", label: "Clean / Editorial" },
 ];
+
+const TARGET_DURATION_OPTIONS: Array<{ value: TargetReelDuration; label: string }> = [
+  { value: 15_000, label: "15s" },
+  { value: 30_000, label: "30s" },
+  { value: 45_000, label: "45s" },
+  { value: "full", label: "Full" },
+];
+
+const ASPECT_RATIO_OPTIONS: AspectRatio[] = ["9:16", "4:5", "1:1", "16:9"];
 
 const SECTION_STYLE: Record<SongSectionRole, { bar: string; badge: string; label: string }> = {
   intro: { bar: "bg-[#3B4A62]", badge: "border-[#3B4A62] bg-[#141A24] text-[#CBD5E1]", label: "INTRO" },
@@ -84,6 +96,7 @@ export function SongDirectorView({
   onLoadTimelineState,
   onAttachSongFile,
   onSetBackdropMeta,
+  onSetAspectRatio,
   onOpenTimeline,
   onOpenVault,
 }: SongDirectorViewProps) {
@@ -94,6 +107,13 @@ export function SongDirectorView({
   const [audioProfile, setAudioProfile] = useState<AudioSongProfile | null>(null);
 
   const [vibeOverride, setVibeOverride] = useState<VibeOverride>("auto");
+  const [targetDuration, setTargetDuration] = useState<TargetReelDuration>(30_000);
+  const [targetAspectRatio, setTargetAspectRatio] = useState<AspectRatio>("9:16");
+  const [windowStartMs, setWindowStartMs] = useState(0);
+  const [windowEndMs, setWindowEndMs] = useState(30_000);
+  const [windowReason, setWindowReason] = useState("Strongest drop + peak beat density");
+  const [windowManual, setWindowManual] = useState(false);
+
   const [selectedBundleId, setSelectedBundleId] = useState<string | null>(null);
   const [lyrics, setLyrics] = useState("");
   const [creativeNote, setCreativeNote] = useState("");
@@ -107,6 +127,27 @@ export function SongDirectorView({
   const [copyError, setCopyError] = useState<string | null>(null);
   const [confirmLoadOpen, setConfirmLoadOpen] = useState(false);
   const [loadedNotice, setLoadedNotice] = useState<string | null>(null);
+
+  const cleanedTitle = useMemo(
+    () => (audioProfile ? cleanSongTitle(audioProfile.fileName) : ""),
+    [audioProfile]
+  );
+
+  const applyAutoWindow = (profile: AudioSongProfile, dur: TargetReelDuration) => {
+    const requestedMs = dur === "full" ? profile.durationMs : dur;
+    const picked = pickViralWindow(profile, requestedMs);
+    setWindowStartMs(picked.startMs);
+    setWindowEndMs(picked.endMs);
+    setWindowReason(picked.reason);
+    setWindowManual(false);
+  };
+
+  const handleSelectTargetDuration = (dur: TargetReelDuration) => {
+    setTargetDuration(dur);
+    if (audioProfile) {
+      applyAutoWindow(audioProfile, dur);
+    }
+  };
 
   const topMatches = useMemo(() => {
     if (!audioProfile || bundles.length === 0) return [];
@@ -135,6 +176,7 @@ export function SongDirectorView({
       const profile = await analyzeLocalAudioFile(file);
       onAttachSongFile(file);
       setAudioProfile(profile);
+      applyAutoWindow(profile, targetDuration);
       setSelectedBundleId(null);
     } catch (err: unknown) {
       setAudioError(err instanceof Error ? err.message : "Failed to analyze audio file.");
@@ -149,6 +191,11 @@ export function SongDirectorView({
     setPlanError(null);
     setLoadedNotice(null);
     setGenerating(true);
+    const resolvedTargetMs = targetDuration === "full" ? audioProfile.durationMs : targetDuration;
+    const safeWinStart = Math.max(0, Math.min(audioProfile.durationMs - 1_000, Math.round(windowStartMs)));
+    const safeWinEnd = Math.max(safeWinStart + 1_000, Math.min(audioProfile.durationMs, Math.round(windowEndMs)));
+    const titleClean = cleanSongTitle(audioProfile.fileName);
+
     try {
       const blueprint = await requestDirectorPlan({
         audioProfile,
@@ -157,14 +204,25 @@ export function SongDirectorView({
         model: selectedModel,
         lyrics: lyrics.trim() || undefined,
         creativeNote: creativeNote.trim() || undefined,
+        windowStartMs: safeWinStart,
+        windowEndMs: safeWinEnd,
+        targetDurationMs: resolvedTargetMs,
+        cleanedTitle: titleClean,
+        aspectRatio: targetAspectRatio,
       });
       const plan: SavedDirectorPlan = {
         id: makeDirectorPlanId(),
         createdAt: new Date().toISOString(),
-        songTitle: audioProfile.fileName.replace(/\.[^.]+$/, ""),
+        songTitle: titleClean,
         vibeOverride,
         bundleId: effectiveMatch.bundle.id,
         bundleName: effectiveMatch.bundle.name,
+        targetAspectRatio,
+        targetDurationMs: safeWinEnd - safeWinStart,
+        windowStartMs: safeWinStart,
+        windowEndMs: safeWinEnd,
+        audioOffsetMs: safeWinStart,
+        windowReason: windowManual ? "Custom window selected" : windowReason,
         audioProfile,
         blueprint,
       };
@@ -214,16 +272,35 @@ export function SongDirectorView({
     const bundle = bundles.find((b) => b.id === activePlan.bundleId);
     const dna = bundle ? buildBundleStyleDna(bundle, templates) : null;
     const nextState = buildStarterTimelineFromPlan(timeline, activePlan, bundle, templates);
+    const fullDurationMs = Math.max(2_000, Math.round(activePlan.audioProfile.durationMs));
+    const rawWinStart =
+      typeof activePlan.windowStartMs === "number" && Number.isFinite(activePlan.windowStartMs)
+        ? Math.round(activePlan.windowStartMs)
+        : 0;
+    const rawWinEnd =
+      typeof activePlan.windowEndMs === "number" && Number.isFinite(activePlan.windowEndMs)
+        ? Math.round(activePlan.windowEndMs)
+        : fullDurationMs;
+    const winStart = Math.max(0, Math.min(fullDurationMs - 1_000, rawWinStart));
+    const winEnd = Math.max(winStart + 1_000, Math.min(fullDurationMs, rawWinEnd));
+    const shiftedBeats = activePlan.audioProfile.beatMarkersMs
+      .filter((b) => b >= winStart && b <= winEnd)
+      .map((b) => Math.max(0, b - winStart));
+    const videoCutCount =
+      nextState.tracks.find((t) => t.id === "trk_video")?.clips.length ?? activePlan.blueprint.segments.length;
+
     onLoadTimelineState(nextState, { preserveSong: true });
+    onSetAspectRatio?.(activePlan.targetAspectRatio ?? "9:16");
     onSetBackdropMeta({
       paletteHex: dna?.paletteHex ?? [],
       moodTags: dna?.moodTags ?? [],
       filterLabel: dna?.filterLabel ?? "",
-      beatMarkersMs: activePlan.audioProfile.beatMarkersMs,
+      beatMarkersMs: shiftedBeats,
+      trackTitle: activePlan.songTitle,
     });
     setConfirmLoadOpen(false);
     setLoadedNotice(
-      `Loaded ${activePlan.blueprint.segments.length} section markers, beat-reactive backdrop, & session song audio into Timeline (locked tracks & Vault templates untouched).`
+      `Loaded ${videoCutCount} beat-synced cuts (${formatSongMs(winEnd - winStart)} Reel from ${formatSongMs(winStart)}–${formatSongMs(winEnd)}) with synced chorus audio offset into Timeline.`
     );
   };
 
@@ -321,13 +398,13 @@ export function SongDirectorView({
               </div>
             )}
 
-            {/* Energy Waveform Preview */}
+            {/* Energy Waveform Preview + Viral Reel Window Controls */}
             {audioProfile && (
               <div className="space-y-3 rounded-md border border-[#1E242D] bg-[#0B0D10] p-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="min-w-0">
                     <p className="truncate text-xs font-medium text-[#EEF1F5]">
-                      {audioProfile.fileName}
+                      {cleanedTitle}
                     </p>
                     <p className="font-mono text-[11px] text-[#6C7684] tabular-nums">
                       {formatSongMs(audioProfile.durationMs)} · {audioProfile.beatMarkersMs.length} beat peaks · {audioProfile.sections.length} sections
@@ -362,13 +439,22 @@ export function SongDirectorView({
                   })}
                 </div>
 
-                {/* RMS Energy bars + beat ticks */}
-                <div className="relative h-20 w-full rounded bg-[#0E1217] px-1 pt-2 pb-3">
+                {/* RMS Energy bars + beat ticks + viral window highlight */}
+                <div className="relative h-20 w-full overflow-hidden rounded bg-[#0E1217] px-1 pt-2 pb-3">
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute top-0 bottom-0 z-10 border-x border-[#E5A93C] bg-[#E5A93C]/12"
+                    style={{
+                      left: `${Math.max(0, Math.min(100, (windowStartMs / Math.max(1, audioProfile.durationMs)) * 100))}%`,
+                      width: `${Math.max(2, Math.min(100, ((windowEndMs - windowStartMs) / Math.max(1, audioProfile.durationMs)) * 100))}%`,
+                    }}
+                  />
                   <div className="flex h-full items-end gap-[2px]">
                     {audioProfile.energyBuckets.map((val, idx) => {
                       const tMs =
                         ((idx + 0.5) / Math.max(1, audioProfile.energyBuckets.length)) *
                         audioProfile.durationMs;
+                      const inWindow = tMs >= windowStartMs && tMs <= windowEndMs;
                       const sec =
                         audioProfile.sections.find((s) => tMs >= s.startMs && tMs <= s.endMs) ??
                         audioProfile.sections[0];
@@ -377,7 +463,9 @@ export function SongDirectorView({
                         <div
                           key={idx}
                           style={{ height: `${Math.max(8, Math.round(val * 100))}%` }}
-                          className={`min-w-0 flex-1 rounded-t-sm opacity-90 ${barClass}`}
+                          className={`min-w-0 flex-1 rounded-t-sm transition-opacity ${barClass} ${
+                            inWindow ? "opacity-95" : "opacity-30"
+                          }`}
                           title={`${formatSongMs(tMs)} · Energy ${Math.round(val * 100)}%`}
                         />
                       );
@@ -395,6 +483,112 @@ export function SongDirectorView({
                       />
                     ))}
                   </div>
+                </div>
+
+                {/* Target Reel Duration Pills & Aspect Ratio */}
+                <div className="space-y-2.5 border-t border-[#1E242D] pt-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div role="radiogroup" aria-label="Target Reel duration" className="flex items-center gap-1">
+                      {TARGET_DURATION_OPTIONS.map((opt) => {
+                        const active = targetDuration === opt.value;
+                        return (
+                          <button
+                            key={String(opt.value)}
+                            type="button"
+                            role="radio"
+                            aria-checked={active}
+                            onClick={() => handleSelectTargetDuration(opt.value)}
+                            className={`rounded border px-2 py-1 font-mono text-[11px] font-medium transition-colors ${
+                              active
+                                ? "border-[#E5A93C] bg-[#1A150D] text-[#F5D28B]"
+                                : "border-[#242B35] bg-[#12161B] text-[#9AA4B2] hover:text-[#EEF1F5]"
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <select
+                      aria-label="Target aspect ratio"
+                      value={targetAspectRatio}
+                      onChange={(e) => setTargetAspectRatio(e.target.value as AspectRatio)}
+                      className="rounded border border-[#242B35] bg-[#12161B] px-2 py-1 font-mono text-[11px] text-[#EEF1F5] focus:border-[#E5A93C] focus:outline-none"
+                    >
+                      {ASPECT_RATIO_OPTIONS.map((ar) => (
+                        <option key={ar} value={ar}>
+                          {ar}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {/* Picked viral window summary */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <span className="font-mono text-[#F5D28B] tabular-nums">
+                      {formatSongMs(windowStartMs)} – {formatSongMs(windowEndMs)}
+                      <span className="ml-1.5 font-sans text-[#9AA4B2]">
+                        · {windowManual ? "Custom window" : windowReason}
+                      </span>
+                    </span>
+                    {windowManual && (
+                      <button
+                        type="button"
+                        onClick={() => applyAutoWindow(audioProfile, targetDuration)}
+                        className="text-[10px] font-medium text-[#E5A93C] underline hover:text-[#F5D28B]"
+                      >
+                        Auto-pick best
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Simple Start / End adjust sliders */}
+                  {audioProfile.durationMs > 2_000 && (
+                    <div className="grid grid-cols-2 gap-3 pt-0.5 text-[10px] text-[#6C7684]">
+                      <label className="space-y-1">
+                        <span className="flex items-center justify-between font-mono tabular-nums">
+                          <span>Start</span>
+                          <span className="text-[#CBD5E1]">{formatSongMs(windowStartMs)}</span>
+                        </span>
+                        <input
+                          type="range"
+                          min={0}
+                          max={Math.max(0, windowEndMs - 2_000)}
+                          step={500}
+                          value={windowStartMs}
+                          onChange={(e) => {
+                            const nextStart = Math.min(windowEndMs - 2_000, Math.max(0, Number(e.target.value)));
+                            setWindowStartMs(nextStart);
+                            setWindowManual(true);
+                          }}
+                          className="w-full accent-[#E5A93C]"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="flex items-center justify-between font-mono tabular-nums">
+                          <span>End</span>
+                          <span className="text-[#CBD5E1]">{formatSongMs(windowEndMs)}</span>
+                        </span>
+                        <input
+                          type="range"
+                          min={Math.min(audioProfile.durationMs, windowStartMs + 2_000)}
+                          max={audioProfile.durationMs}
+                          step={500}
+                          value={windowEndMs}
+                          onChange={(e) => {
+                            const nextEnd = Math.max(
+                              windowStartMs + 2_000,
+                              Math.min(audioProfile.durationMs, Number(e.target.value))
+                            );
+                            setWindowEndMs(nextEnd);
+                            setWindowManual(true);
+                          }}
+                          className="w-full accent-[#E5A93C]"
+                        />
+                      </label>
+                    </div>
+                  )}
                 </div>
               </div>
             )}
@@ -705,11 +899,24 @@ export function SongDirectorView({
                       {activePlan.blueprint.title}
                     </h3>
                     <span className="font-mono text-[11px] text-[#E5A93C] tabular-nums">
-                      {activePlan.audioProfile.estimatedBpm} BPM · {formatSongMs(activePlan.audioProfile.durationMs)}
+                      {activePlan.targetAspectRatio ?? "9:16"} · {activePlan.audioProfile.estimatedBpm} BPM ·{" "}
+                      {formatSongMs(
+                        typeof activePlan.windowStartMs === "number" &&
+                          typeof activePlan.windowEndMs === "number"
+                          ? activePlan.windowEndMs - activePlan.windowStartMs
+                          : activePlan.audioProfile.durationMs
+                      )}
                     </span>
                   </div>
                   <p className="text-[11px] text-[#6C7684]">
-                    Song: {activePlan.songTitle} · Directed by <span className="text-[#9AA4B2]">{activePlan.bundleName}</span> · Vibe: {activePlan.vibeOverride}
+                    Song: {activePlan.songTitle}
+                    {typeof activePlan.windowStartMs === "number" &&
+                    typeof activePlan.windowEndMs === "number" &&
+                    activePlan.windowEndMs - activePlan.windowStartMs <
+                      activePlan.audioProfile.durationMs - 200
+                      ? ` (${formatSongMs(activePlan.windowStartMs)}–${formatSongMs(activePlan.windowEndMs)})`
+                      : ""}{" "}
+                    · Directed by <span className="text-[#9AA4B2]">{activePlan.bundleName}</span> · Vibe: {activePlan.vibeOverride}
                   </p>
                 </div>
 

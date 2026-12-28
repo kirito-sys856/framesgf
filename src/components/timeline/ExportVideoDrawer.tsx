@@ -12,6 +12,7 @@ import {
   formatExportClock,
   parseExportClockInput,
 } from "../../core/videoExporter.ts";
+import { collectExportSfxCues } from "../../core/sfxAudioMath.ts";
 import type { ExportAspectRatio, ExportProgress, ExportResult } from "../../core/videoExporter.ts";
 
 interface ExportVideoDrawerProps {
@@ -51,10 +52,15 @@ export function ExportVideoDrawer({
 
   const [aspectRatio, setAspectRatio] = useState<ExportAspectRatio>(defaultAspectRatio);
   const [rangeMode, setRangeMode] = useState<"full" | "custom">("full");
+  const [showTitleHud, setShowTitleHud] = useState(false);
   const [customStartText, setCustomStartText] = useState("0:00");
   const [customEndText, setCustomEndText] = useState(() =>
     formatExportClock(Math.min(timeline.durationMs, 30_000))
   );
+
+  useEffect(() => {
+    setAspectRatio(defaultAspectRatio);
+  }, [defaultAspectRatio]);
 
   const [exporting, setExporting] = useState(false);
   const [progress, setProgress] = useState<ExportProgress | null>(null);
@@ -97,6 +103,10 @@ export function ExportVideoDrawer({
   }, [rangeMode, customStartText, customEndText, timeline.durationMs]);
 
   const hasUnmutedSong = Boolean(sessionSong?.objectUrl && !songMuted);
+  const hasUnmutedSfx = useMemo(
+    () => collectExportSfxCues(timeline, resolvedRange.startMs, resolvedRange.endMs).length > 0,
+    [timeline, resolvedRange.startMs, resolvedRange.endMs]
+  );
 
   const handleStartExport = async () => {
     if (!detectedFormat.supported || exporting) return;
@@ -122,10 +132,12 @@ export function ExportVideoDrawer({
         startMs: resolvedRange.startMs,
         endMs: resolvedRange.endMs,
         sessionSongUrl: hasUnmutedSong ? sessionSong?.objectUrl : null,
-        includeAudio: hasUnmutedSong,
+        includeAudio: hasUnmutedSong || hasUnmutedSfx,
         backdropMeta,
         bgMedia,
-        fileBaseName: sessionSong?.fileName ?? "framevault-edit",
+        fileBaseName:
+          backdropMeta?.trackTitle?.trim() || sessionSong?.fileName || "framevault-edit",
+        showTitleHud,
         signal: controller.signal,
         onProgress: (p) => setProgress(p),
       });
@@ -203,8 +215,8 @@ export function ExportVideoDrawer({
         </div>
       )}
 
-      {/* Notices for silent export */}
-      {!sessionSong && (
+      {/* Notices for silent or SFX-only export */}
+      {!sessionSong && !hasUnmutedSfx && (
         <div className="flex items-center gap-2 rounded-md border border-[#3B321F] bg-[#1A1610] px-3 py-2 text-[11px] text-[#FCD34D]">
           <VolumeX className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           <span>
@@ -212,10 +224,20 @@ export function ExportVideoDrawer({
           </span>
         </div>
       )}
+      {!sessionSong && hasUnmutedSfx && (
+        <div className="flex items-center gap-2 rounded-md border border-[#3B321F] bg-[#1A1610] px-3 py-2 text-[11px] text-[#FCD34D]">
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span>
+            No song attached — exporting with timeline SFX cues only. Attach a song in the transport bar to mix music in.
+          </span>
+        </div>
+      )}
       {sessionSong && songMuted && (
         <div className="flex items-center gap-2 rounded-md border border-[#3B321F] bg-[#1A1610] px-3 py-2 text-[11px] text-[#FCD34D]">
           <VolumeX className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-          <span>Song is currently muted — unmute it to bake audio into the exported file.</span>
+          <span>
+            Song is currently muted — {hasUnmutedSfx ? "export will include timeline SFX cues only." : "unmute it to bake audio into the exported file."}
+          </span>
         </div>
       )}
 
@@ -304,6 +326,17 @@ export function ExportVideoDrawer({
         </div>
       </div>
 
+      <label className="flex cursor-pointer items-center gap-2 text-[11px] text-[#CBD5E1]">
+        <input
+          type="checkbox"
+          checked={showTitleHud}
+          disabled={exporting}
+          onChange={(e) => setShowTitleHud(e.target.checked)}
+          className="h-3.5 w-3.5 rounded border-[#2A3340] bg-[#0B0D10] accent-[#E5A93C]"
+        />
+        <span>Show title HUD overlay</span>
+      </label>
+
       {/* Live Progress */}
       {exporting && progress && (
         <div className="space-y-1.5 rounded-md border border-[#2A3340] bg-[#0B0D10] p-3">
@@ -335,6 +368,17 @@ export function ExportVideoDrawer({
           className="rounded-md border border-[#5B2929] bg-[#1E1212] px-3 py-2 text-xs text-[#FCA5A5]"
         >
           {error}
+        </div>
+      )}
+
+      {/* Visible audio decoding / resume warning */}
+      {result?.audioWarning && !exporting && (
+        <div
+          role="alert"
+          className="flex items-start gap-2 rounded-md border border-[#5B451F] bg-[#1E180F] px-3 py-2 text-xs text-[#FCD34D]"
+        >
+          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span>{result.audioWarning}</span>
         </div>
       )}
 

@@ -1,5 +1,6 @@
 import type { MoodVector } from "./common.ts";
 import type { PairedBundle, TemplateCategory, TemplateItem } from "./template.ts";
+import type { TimelineState } from "./timeline.ts";
 import type { VideoAnalysis } from "./videoAnalysis.ts";
 import type { EditingSkillCard, SwipeEntry } from "./growth.ts";
 import type { SavedDirectorPlan } from "./director.ts";
@@ -11,6 +12,7 @@ export interface VaultExportPayload {
   templates: TemplateItem[];
   bundles: PairedBundle[];
   analyses: VideoAnalysis[];
+  timeline?: TimelineState;
   editingSkills?: EditingSkillCard[];
   swipeEntries?: SwipeEntry[];
   directorPlans?: SavedDirectorPlan[];
@@ -74,6 +76,73 @@ export function isValidPairedBundle(value: unknown): value is PairedBundle {
   );
 }
 
+export function sanitizeTimelineState(timeline: TimelineState): TimelineState {
+  const safeOffset =
+    typeof timeline.audioOffsetMs === "number" &&
+    Number.isFinite(timeline.audioOffsetMs) &&
+    timeline.audioOffsetMs >= 0
+      ? Math.round(timeline.audioOffsetMs)
+      : 0;
+  const safeDuration =
+    typeof timeline.durationMs === "number" &&
+    Number.isFinite(timeline.durationMs) &&
+    timeline.durationMs >= 2000
+      ? Math.round(timeline.durationMs)
+      : 15_000;
+
+  return {
+    id: typeof timeline.id === "string" && timeline.id.length > 0 ? timeline.id : "tl_main",
+    revision:
+      typeof timeline.revision === "number" && Number.isFinite(timeline.revision) && timeline.revision >= 0
+        ? Math.round(timeline.revision)
+        : 0,
+    durationMs: safeDuration,
+    audioOffsetMs: safeOffset,
+    tracks: timeline.tracks.map((track) => ({
+      ...track,
+      locked: Boolean(track.locked),
+      muted: Boolean(track.muted),
+      clips: track.clips.map((clip) => {
+        if (clip.resolvedAsset?.provider === "local" && clip.resolvedAsset.previewUrl.startsWith("blob:")) {
+          return {
+            ...clip,
+            resolvedAsset: {
+              ...clip.resolvedAsset,
+              previewUrl: "",
+            },
+          };
+        }
+        return clip;
+      }),
+    })),
+  };
+}
+
+function isValidTimelineCandidate(value: unknown): value is TimelineState {
+  if (!value || typeof value !== "object") return false;
+  const tl = value as Record<string, unknown>;
+  if (!Array.isArray(tl.tracks)) return false;
+  return tl.tracks.every((t) => {
+    if (!t || typeof t !== "object") return false;
+    const track = t as Record<string, unknown>;
+    if (typeof track.id !== "string" || typeof track.kind !== "string" || !Array.isArray(track.clips)) {
+      return false;
+    }
+    return track.clips.every((c) => {
+      if (!c || typeof c !== "object") return false;
+      const clip = c as Record<string, unknown>;
+      return (
+        typeof clip.id === "string" &&
+        clip.id.length > 0 &&
+        typeof clip.trackId === "string" &&
+        typeof clip.label === "string" &&
+        isFiniteNumber(clip.startMs) &&
+        isFiniteNumber(clip.endMs)
+      );
+    });
+  });
+}
+
 export function validateVaultExportPayload(
   raw: unknown
 ): { ok: true; payload: VaultExportPayload } | { ok: false; error: string } {
@@ -95,7 +164,13 @@ export function validateVaultExportPayload(
   if (invalidBundleIdx !== -1) {
     return { ok: false, error: `Bundle at index ${invalidBundleIdx} failed schema validation.` };
   }
+  if (obj.timeline !== undefined && obj.timeline !== null && !isValidTimelineCandidate(obj.timeline)) {
+    return { ok: false, error: "Timeline field failed schema validation." };
+  }
   const analyses = Array.isArray(obj.analyses) ? (obj.analyses as VideoAnalysis[]) : [];
+  const timeline = isValidTimelineCandidate(obj.timeline)
+    ? sanitizeTimelineState(obj.timeline)
+    : undefined;
   const editingSkills = Array.isArray(obj.editingSkills)
     ? (obj.editingSkills as EditingSkillCard[]).filter(
         (s) => s && typeof s.id === "string" && typeof s.title === "string" && Array.isArray(s.steps)
@@ -129,6 +204,7 @@ export function validateVaultExportPayload(
       templates: obj.templates as TemplateItem[],
       bundles: obj.bundles as PairedBundle[],
       analyses,
+      ...(timeline ? { timeline } : {}),
       ...(editingSkills ? { editingSkills } : {}),
       ...(swipeEntries ? { swipeEntries } : {}),
       ...(directorPlans ? { directorPlans } : {}),

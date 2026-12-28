@@ -52,6 +52,7 @@ interface TimelineEditorViewProps {
   songMuted?: boolean;
   backdropMeta?: PreviewBackdropMeta | null;
   bgMedia?: SessionBgMedia | null;
+  defaultAspectRatio?: AspectRatio;
   onAttachSongFile?: (file: File) => void;
   onClearSong?: () => void;
   onToggleSongMute?: () => void;
@@ -103,6 +104,7 @@ export function TimelineEditorView({
   songMuted = false,
   backdropMeta = null,
   bgMedia = null,
+  defaultAspectRatio = "9:16",
   onAttachSongFile,
   onClearSong,
   onToggleSongMute,
@@ -124,7 +126,12 @@ export function TimelineEditorView({
 }: TimelineEditorViewProps) {
   const [playheadMs, setPlayheadMs] = useState(0);
   const [playing, setPlaying] = useState(false);
-  const [aspectRatio, setAspectRatio] = useState<AspectRatio>("9:16");
+  const [aspectRatio, setAspectRatio] = useState<AspectRatio>(defaultAspectRatio);
+
+  useEffect(() => {
+    setAspectRatio(defaultAspectRatio);
+  }, [defaultAspectRatio]);
+
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
   const [rightTab, setRightTab] = useState<"inspector" | "chat">("chat");
   const [feedback, setFeedback] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
@@ -183,8 +190,10 @@ export function TimelineEditorView({
       return;
     }
 
+    const audioOffsetMs = Math.max(0, Math.round(timelineRef.current.audioOffsetMs ?? 0));
+
     if (audio && sessionSong?.objectUrl) {
-      const targetSec = Math.max(0, playheadRef.current / 1000);
+      const targetSec = Math.max(0, (audioOffsetMs + playheadRef.current) / 1000);
       if (Math.abs(audio.currentTime - targetSec) > 0.08) {
         try {
           audio.currentTime = targetSec;
@@ -206,6 +215,7 @@ export function TimelineEditorView({
 
       const prevMs = playheadRef.current;
       const activeAudio = songAudioRef.current;
+      const offsetMs = Math.max(0, Math.round(timelineRef.current.audioOffsetMs ?? 0));
       const useAudioClock = Boolean(
         activeAudio &&
           sessionSong?.objectUrl &&
@@ -214,7 +224,7 @@ export function TimelineEditorView({
           activeAudio.readyState >= 2
       );
       const nextRaw = useAudioClock
-        ? activeAudio!.currentTime * 1000
+        ? Math.max(0, activeAudio!.currentTime * 1000 - offsetMs)
         : prevMs + dt;
       const dur = timelineRef.current.durationMs;
       const includeAtStart = justStartedRef.current;
@@ -225,7 +235,7 @@ export function TimelineEditorView({
         if (activeAudio) {
           activeAudio.pause();
           try {
-            activeAudio.currentTime = 0;
+            activeAudio.currentTime = offsetMs / 1000;
           } catch {
             // Ignore seek errors
           }
@@ -410,8 +420,9 @@ export function TimelineEditorView({
     const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
     const nextMs = Math.round(ratio * timeline.durationMs);
     if (songAudioRef.current) {
+      const offsetMs = Math.max(0, Math.round(timelineRef.current.audioOffsetMs ?? 0));
       try {
-        songAudioRef.current.currentTime = nextMs / 1000;
+        songAudioRef.current.currentTime = (offsetMs + nextMs) / 1000;
       } catch {
         // Ignore seek errors
       }
@@ -608,7 +619,7 @@ export function TimelineEditorView({
             onApplyAutoFillStockMedia?.(assignments);
             setFeedback({
               kind: "ok",
-              text: `Auto-filled ${assignments.length} B-roll section(s) onto Video track.`,
+              text: `Auto-filled ${assignments.length} B-roll cut(s) onto Video track.`,
             });
           }}
           onSetBackgroundMedia={(asset) => {
@@ -629,9 +640,7 @@ export function TimelineEditorView({
           songMuted={songMuted}
           backdropMeta={backdropMeta}
           bgMedia={bgMedia}
-          defaultAspectRatio={
-            aspectRatio === "1:1" || aspectRatio === "16:9" ? aspectRatio : "9:16"
-          }
+          defaultAspectRatio={aspectRatio}
           onClose={() => setShowExportDrawer(false)}
           onPausePreview={() => {
             sfxEngine.stopAll();
@@ -699,9 +708,10 @@ export function TimelineEditorView({
                 setPlaying(false);
                 const nextMs = Number(e.target.value);
                 if (songAudioRef.current) {
+                  const offsetMs = Math.max(0, Math.round(timelineRef.current.audioOffsetMs ?? 0));
                   songAudioRef.current.pause();
                   try {
-                    songAudioRef.current.currentTime = nextMs / 1000;
+                    songAudioRef.current.currentTime = (offsetMs + nextMs) / 1000;
                   } catch {
                     // Ignore seek errors
                   }

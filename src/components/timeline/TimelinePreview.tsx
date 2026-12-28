@@ -8,16 +8,26 @@ import { gridToCssTemplate } from "../../core/gridMath.ts";
 import {
   EDITORIAL_LINE_HEIGHT,
   EDITORIAL_MAX_WIDTH_RATIO,
+  KINETIC_EXIT_MS,
   computeBeatPulse,
   computeBeatRing,
   computeEditorialFontSizePx,
-  computeEditorialFontWeight,
-  computeTextMotion,
+  computeKineticTextMotion,
+  computeParallaxLayers,
+  computeTransitionOverlay,
+  computeWordEntryState,
+  drawAtmosphereOverlay,
   drawProceduralBackdrop,
   formatCornerTrackLabel,
   resolveAmbientPalette,
+  resolveTextAnimationStyle,
   wrapTextToFit,
 } from "../../core/videoExporter.ts";
+import {
+  TYPOGRAPHY_PRESETS,
+  buildPresetFontStack,
+  resolveTypographyPreset,
+} from "../../core/typographyPresets.ts";
 
 export interface PreviewBackdropMeta {
   paletteHex?: string[];
@@ -41,6 +51,7 @@ interface TimelinePreviewProps {
   playing?: boolean;
   backdropMeta?: PreviewBackdropMeta | null;
   bgMedia?: SessionBgMedia | null;
+  showTitleHud?: boolean;
   onAttachBgMedia?: (file: File) => void;
   onClearBgMedia?: () => void;
 }
@@ -95,12 +106,14 @@ export function TimelinePreview({
   playing = false,
   backdropMeta,
   bgMedia,
+  showTitleHud = false,
   onAttachBgMedia,
   onClearBgMedia,
 }: TimelinePreviewProps) {
   const templateMap = useMemo(() => new Map(templates.map((t) => [t.id, t])), [templates]);
   const frameRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const atmoCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const grainCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const measureCtxRef = useRef<CanvasRenderingContext2D | null>(null);
   const bgVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -262,10 +275,10 @@ export function TimelinePreview({
       paletteHex: effectivePalette,
       beatPulse,
       beatRingProgress,
-      grainTile: grainCanvasRef.current,
-      grainIntensity,
+      grainTile: null, // grain rendered in Layer 2 atmosphere canvas at 1.9x parallax
+      grainIntensity: 0,
     });
-  }, [playheadMs, effectivePalette, beatPulse, beatRingProgress, grainIntensity]);
+  }, [playheadMs, effectivePalette, beatPulse, beatRingProgress]);
 
   const activeMotion = activeByKind.motion[0];
   const motionTransform = useMemo(() => {
@@ -294,25 +307,90 @@ export function TimelinePreview({
       : undefined;
 
   const activeTransition = activeByKind.transition[0];
-  const transitionOverlay = useMemo(() => {
-    if (!activeTransition) return null;
-    const dur = Math.max(160, activeTransition.endMs - activeTransition.startMs);
-    const p = Math.max(0, Math.min(1, (playheadMs - activeTransition.startMs) / dur));
-    const curve = Math.sin(p * Math.PI);
-    const kind = String(activeTransition.params.type ?? activeTransition.label ?? "dissolve").toLowerCase();
-    if (/fade|dip/.test(kind)) {
-      return { color: "rgba(16,20,28,1)", opacity: curve * 0.36 };
+  const transitionOverlay = useMemo(
+    () => computeTransitionOverlay(activeTransition, playheadMs),
+    [activeTransition, playheadMs]
+  );
+
+  const activeVideoIndex = useMemo(() => {
+    if (!activeLayoutClip) return 0;
+    const vTrack = timeline.tracks.find((t) => !t.muted && t.kind === "video");
+    return Math.max(0, vTrack?.clips.findIndex((c) => c.id === activeLayoutClip.id) ?? 0);
+  }, [activeLayoutClip, timeline.tracks]);
+
+  const canvasDims =
+    aspectRatio === "9:16"
+      ? { w: 288, h: 512 }
+      : aspectRatio === "4:5"
+        ? { w: 320, h: 400 }
+        : aspectRatio === "1:1"
+          ? { w: 360, h: 360 }
+          : { w: 512, h: 288 };
+
+  const parallax = useMemo(
+    () =>
+      computeParallaxLayers({
+        clip: activeLayoutClip,
+        playheadMs,
+        beatPulse,
+        clipIndex: activeVideoIndex,
+        widthPx: Math.max(120, frameSize.width),
+        heightPx: Math.max(120, frameSize.height),
+      }),
+    [activeLayoutClip, playheadMs, beatPulse, activeVideoIndex, frameSize.width, frameSize.height]
+  );
+
+  // Layer 2: Draw midground atmosphere (bokeh dust, light-leak flare, subtle film grain) at 1.9x Layer 1 drift
+  useEffect(() => {
+    const atmoCanvas = atmoCanvasRef.current;
+    if (!atmoCanvas) return;
+    const ctx = atmoCanvas.getContext("2d");
+    if (!ctx) return;
+
+    ctx.clearRect(0, 0, atmoCanvas.width, atmoCanvas.height);
+    const scaleX = atmoCanvas.width / Math.max(1, frameSize.width);
+    const scaleY = atmoCanvas.height / Math.max(1, frameSize.height);
+    drawAtmosphereOverlay({
+      ctx,
+      w: atmoCanvas.width,
+      h: atmoCanvas.height,
+      playheadMs,
+      paletteHex: effectivePalette,
+      beatPulse,
+      grainTile: grainCanvasRef.current,
+      grainIntensity,
+      parallaxX: parallax.atmosphere.xPx * scaleX,
+      parallaxY: parallax.atmosphere.yPx * scaleY,
+    });
+  }, [
+    playheadMs,
+    effectivePalette,
+    beatPulse,
+    grainIntensity,
+    parallax.atmosphere.xPx,
+    parallax.atmosphere.yPx,
+    frameSize.width,
+    frameSize.height,
+  ]);
+
+  const combinedBgTransform = useMemo(() => {
+    const parts: string[] = [];
+    const hasBgMedia = Boolean(resolvedBgMedia);
+    if (hasBgMedia && (parallax.bg.xPx !== 0 || parallax.bg.yPx !== 0)) {
+      parts.push(`translate(${parallax.bg.xPx.toFixed(1)}px, ${parallax.bg.yPx.toFixed(1)}px)`);
     }
-    if (/flash|strobe|whip/.test(kind)) {
-      return { color: "rgba(245,239,226,1)", opacity: curve * 0.3 };
+    const bgScale = hasBgMedia ? parallax.bg.scale : 1 + beatPulse * 0.025;
+    const extraScale = bgScale * (transitionOverlay?.zoomPunchScale ?? 1);
+    if (Math.abs(extraScale - 1) > 0.002) {
+      parts.push(`scale(${extraScale.toFixed(3)})`);
     }
-    return { color: "rgba(238,241,245,1)", opacity: curve * 0.22 };
-  }, [activeTransition, playheadMs]);
+    if (motionTransform !== "none") {
+      parts.push(motionTransform);
+    }
+    return parts.length > 0 ? parts.join(" ") : "none";
+  }, [resolvedBgMedia, parallax.bg, beatPulse, transitionOverlay?.zoomPunchScale, motionTransform]);
 
   const trackLabel = formatCornerTrackLabel(backdropMeta?.trackTitle);
-  const activeSectionTag = activeLayoutClip?.label
-    ? activeLayoutClip.label.replace(/\s*\(\d+s.*\)$/, "").trim().slice(0, 18)
-    : effectiveMoodTags[0] ?? "";
   const progressPct = Math.max(0, Math.min(100, (playheadMs / Math.max(1, timeline.durationMs)) * 100));
 
   const frameAspectClass =
@@ -324,15 +402,6 @@ export function TimelinePreview({
           ? "h-[280px] aspect-square"
           : "w-full max-w-[560px] aspect-video";
 
-  const canvasDims =
-    aspectRatio === "9:16"
-      ? { w: 288, h: 512 }
-      : aspectRatio === "4:5"
-        ? { w: 320, h: 400 }
-        : aspectRatio === "1:1"
-          ? { w: 360, h: 360 }
-          : { w: 512, h: 288 };
-
   return (
     <div className="flex flex-col items-center justify-center gap-3 rounded-lg border border-[#242B35] bg-[#0B0D10] p-5 min-h-[340px]">
       <div
@@ -341,12 +410,12 @@ export function TimelinePreview({
           aspectRatio === "16:9" ? "w-full" : "mx-auto"
         }`}
       >
-        {/* Background + Grade + Kinetic Motion Layer */}
+        {/* Background + Grade + Ken Burns + Kinetic Motion Layer */}
         <div
           className="absolute inset-0 transition-transform duration-75"
           style={{
             filter: cssFilter,
-            transform: motionTransform,
+            transform: combinedBgTransform,
           }}
         >
           {/* Live Procedural Canvas Backdrop (shared renderer with MP4 export) */}
@@ -440,31 +509,81 @@ export function TimelinePreview({
           )}
         </div>
 
-        {/* Minimal corner track / section label */}
-        <div className="pointer-events-none absolute left-2.5 top-2.5 flex max-w-[78%] items-center gap-1.5 rounded-full border border-white/15 bg-[#0B0D12]/45 px-2 py-0.5 text-[8px] font-medium uppercase tracking-[0.08em] text-[#EEF1F5]/80 backdrop-blur-[2px]">
-          <span
-            className="h-1.5 w-1.5 shrink-0 rounded-full"
-            style={{
-              backgroundColor: ambientColors[2],
-              opacity: 0.65 + beatPulse * 0.35,
-            }}
-          />
-          <span className="truncate">
-            {activeSectionTag ? `${trackLabel} · ${activeSectionTag}` : trackLabel}
-          </span>
-        </div>
+        {/* Layer 2: Midground Atmosphere (bokeh dust, light-leak flare, film grain at 1.9x Layer 1 drift) */}
+        <canvas
+          ref={atmoCanvasRef}
+          width={canvasDims.w}
+          height={canvasDims.h}
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 h-full w-full object-cover"
+        />
 
-        {/* Editorial Typography overlay layer (strict space-only wrap + shrink-to-fit inside 78% width) */}
-        <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-1.5 px-3 text-center">
+        {/* Optional corner track title overlay (hidden by default; cleaned short title only) */}
+        {showTitleHud && trackLabel && (
+          <div className="pointer-events-none absolute left-2.5 top-2.5 flex max-w-[78%] items-center gap-1.5 rounded-full border border-white/15 bg-[#0B0D12]/45 px-2 py-0.5 text-[8px] font-medium uppercase tracking-[0.08em] text-[#EEF1F5]/88 backdrop-blur-[2px]">
+            <span
+              className="h-1.5 w-1.5 shrink-0 rounded-full"
+              style={{
+                backgroundColor: ambientColors[2],
+                opacity: 0.65 + beatPulse * 0.35,
+              }}
+            />
+            <span className="truncate">{trackLabel}</span>
+          </div>
+        )}
+
+        {/* Layer 3: Typography counter-drifting at -0.45x opposite Layer 1 with soft radial scrim */}
+        <div
+          className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-1.5 px-3 text-center"
+          style={{
+            transform: `translate(${parallax.text.xPx.toFixed(1)}px, ${parallax.text.yPx.toFixed(1)}px)`,
+          }}
+        >
+          {/* Bright-photo readability: soft wide radial dark scrim behind active text band (no boxy pill) */}
+          {activeByKind.text.length > 0 && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute left-1/2 top-1/2 h-[66%] w-[124%] -translate-x-1/2 -translate-y-1/2"
+              style={{
+                background:
+                  "radial-gradient(ellipse at center, rgba(0,0,0,0.42) 0%, rgba(0,0,0,0.22) 50%, rgba(0,0,0,0) 100%)",
+              }}
+            />
+          )}
           {activeByKind.text.map((clip) => {
             const tpl = clip.templateId ? templateMap.get(clip.templateId) : undefined;
-            const color = String(clip.params.colorHex ?? clip.params.primaryHex ?? tpl?.params.colorHex ?? "#F4F6F9");
+            const textTrackRef = timeline.tracks.find((t) => !t.muted && t.kind === "text");
+            const clipIndex = Math.max(0, textTrackRef?.clips.findIndex((c) => c.id === clip.id) ?? 0);
             const role = String(clip.params.role ?? "");
-            const weight = computeEditorialFontWeight(
-              Number(clip.params.fontWeight ?? tpl?.params.fontWeight),
-              role
+            const styleHint = String(
+              clip.params.presetId ?? clip.params.typographyStyle ?? tpl?.name ?? ""
             );
-            const transform = String(clip.params.textTransform ?? tpl?.params.textTransform ?? "none");
+            const fontGuess = String(clip.params.fontFamilyGuess ?? tpl?.params.fontFamilyGuess ?? "");
+            const preset = resolveTypographyPreset(styleHint, fontGuess);
+            const fontStack = buildPresetFontStack(preset);
+            const animationStyle =
+              clip.params.animationStyle || tpl?.params.animationStyle
+                ? resolveTextAnimationStyle(clip, tpl, clipIndex)
+                : preset.defaultAnimation;
+
+            const color =
+              typeof clip.params.colorHex === "string" &&
+              clip.params.colorHex.trim() &&
+              !/^#(eef1f5|f4f6f9|f8fafc)$/i.test(clip.params.colorHex.trim())
+                ? clip.params.colorHex
+                : preset.fillHex;
+            const accentHex =
+              typeof clip.params.accentColorHex === "string" && clip.params.accentColorHex.trim()
+                ? clip.params.accentColorHex
+                : preset.accentHex;
+            const weight = preset.weight;
+            const explicitTransform = String(clip.params.textTransform ?? tpl?.params.textTransform ?? "");
+            const transform =
+              explicitTransform && explicitTransform !== "none"
+                ? explicitTransform
+                : preset.uppercase
+                  ? "uppercase"
+                  : "none";
             const text = String(clip.params.sampleText ?? clip.label);
 
             const tplScale = tpl ? Number(tpl.params.relativeScale) : NaN;
@@ -476,11 +595,9 @@ export function TimelinePreview({
                   ? tplScale
                   : undefined;
 
-            const initialFontSizePx = computeEditorialFontSizePx(
-              frameSize.width,
-              frameSize.height,
-              rawScale,
-              role
+            const initialFontSizePx = Math.round(
+              computeEditorialFontSizePx(frameSize.width, frameSize.height, rawScale, role) *
+                preset.sizeMultiplier
             );
             const maxWidthPx = frameSize.width * EDITORIAL_MAX_WIDTH_RATIO;
 
@@ -492,47 +609,202 @@ export function TimelinePreview({
               minFontSizePx: 10,
               maxLines: 5,
               measureWidthAtSize: (segment, sizePx) => {
-                if (!mCtx) return segment.length * sizePx * 0.58;
-                mCtx.font = `${weight} ${sizePx}px Inter, system-ui, -apple-system, sans-serif`;
-                return mCtx.measureText(segment).width + segment.length * sizePx * 0.025;
+                if (!mCtx) return segment.length * sizePx * 0.56;
+                mCtx.font = `${preset.italic && animationStyle !== "editorial-duo" ? "italic " : ""}${weight} ${sizePx}px ${fontStack}`;
+                return (
+                  mCtx.measureText(segment).width +
+                  segment.length * sizePx * preset.letterSpacingEm +
+                  sizePx * (preset.italic ? 0.1 : 0.03)
+                );
               },
             });
 
-            const floatDistancePx = Math.max(8, Math.min(16, Math.round(frameSize.height * 0.032)));
-            const motionState = computeTextMotion(
-              playheadMs,
-              clip.startMs,
-              clip.endMs,
-              beatPulse,
-              floatDistancePx
-            );
+            const kinetic = computeKineticTextMotion(playheadMs, clip.startMs, clip.endMs, beatMarkers);
+            const motionScale = frameSize.height / 1280;
+            const previewTrackingSpreadPx = kinetic.trackingSpreadPx * (frameSize.width / 720);
+            const exitShiftY =
+              kinetic.durationMs - kinetic.elapsedMs < KINETIC_EXIT_MS
+                ? -Math.max(
+                    0,
+                    1 -
+                      Math.max(0, kinetic.durationMs - kinetic.elapsedMs) /
+                        Math.min(KINETIC_EXIT_MS, kinetic.durationMs * 0.35)
+                  ) * 18
+                : 0;
+            const previewSwayX = kinetic.swayXPx * motionScale;
+            const previewSwayY = kinetic.swayYPx * motionScale;
+            const previewTranslateY = kinetic.translateYPx * motionScale;
+            const previewExitShiftY = exitShiftY * motionScale;
+            const lineHeight = Math.max(1.14, preset.lineHeight || EDITORIAL_LINE_HEIGHT);
+            const textTransformCss =
+              transform === "uppercase" || transform === "lowercase"
+                ? transform
+                : transform === "title"
+                  ? "capitalize"
+                  : "none";
+            const strokeCss =
+              preset.strokeHex && preset.strokeWidthRatio
+                ? `${Math.max(1, fitted.fontSizePx * preset.strokeWidthRatio).toFixed(1)}px ${preset.strokeHex}`
+                : undefined;
+            const shadowCss = preset.hardOffsetShadow
+              ? `${Math.max(2, Math.round(fitted.fontSizePx * (preset.shadowOffsetYRatio ?? 0.06)))}px ${Math.max(
+                  2,
+                  Math.round(fitted.fontSizePx * (preset.shadowOffsetYRatio ?? 0.06))
+                )}px 0 ${preset.shadowHex ?? "#0B0D10"}`
+              : `0 ${Math.max(2, Math.round(fitted.fontSizePx * (preset.shadowOffsetYRatio ?? 0.06)))}px ${Math.max(
+                  8,
+                  Math.round(fitted.fontSizePx * Math.max(0.36, preset.shadowBlurRatio ?? 0.42))
+                )}px ${preset.shadowHex ?? "rgba(0,0,0,0.76)"}`;
+
+            const sharedTextDecor = {
+              textShadow: shadowCss,
+              ...(strokeCss
+                ? ({ WebkitTextStroke: strokeCss, paintOrder: "stroke fill" } as const)
+                : {}),
+            };
+
+            if (animationStyle === "typewriter") {
+              const totalChars = Math.max(1, fitted.lines.join("").length);
+              const revealWindowMs = Math.min(kinetic.durationMs * 0.5, Math.max(480, totalChars * 40));
+              const charProgress = Math.max(0, Math.min(1, kinetic.elapsedMs / revealWindowMs));
+              let remaining = Math.ceil(totalChars * charProgress);
+              const isNativeTypePreset =
+                preset.id === "dark-ui-code" || preset.id === "win95-bitmap";
+              const typeSize = isNativeTypePreset
+                ? fitted.fontSizePx
+                : Math.max(9, Math.round(fitted.fontSizePx * 0.88));
+              return (
+                <div
+                  key={clip.id}
+                  className="relative"
+                  style={{
+                    fontFamily: isNativeTypePreset
+                      ? fontStack
+                      : '"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
+                    fontWeight: isNativeTypePreset ? weight : 500,
+                    fontSize: `${typeSize}px`,
+                    lineHeight,
+                    letterSpacing: `calc(${Math.max(0.015, preset.letterSpacingEm)}em + ${(previewTrackingSpreadPx * 0.6).toFixed(2)}px)`,
+                    maxWidth: `${Math.round(EDITORIAL_MAX_WIDTH_RATIO * 100)}%`,
+                    color,
+                    opacity: kinetic.opacity,
+                    transform: `translate(${previewSwayX.toFixed(1)}px, ${previewTranslateY.toFixed(1)}px) scale(${kinetic.scale.toFixed(3)})`,
+                    ...sharedTextDecor,
+                  }}
+                >
+                  {fitted.lines.map((line, idx) => {
+                    if (remaining <= 0) return null;
+                    const slice = line.slice(0, Math.min(line.length, remaining));
+                    const isActive = remaining <= line.length && charProgress < 1;
+                    remaining -= line.length;
+                    const showCursor =
+                      isActive ||
+                      (charProgress >= 1 &&
+                        idx === fitted.lines.length - 1 &&
+                        Math.floor(playheadMs / 420) % 2 === 0);
+                    return (
+                      <div
+                        key={`${clip.id}_tw_${idx}`}
+                        className="whitespace-pre"
+                        style={{
+                          color: idx === 0 && preset.id === "dark-ui-code" ? accentHex : color,
+                        }}
+                      >
+                        {slice}
+                        {showCursor && (
+                          <span
+                            className="ml-0.5 inline-block h-[0.95em] w-[0.1em] align-middle"
+                            style={{ backgroundColor: accentHex }}
+                          />
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            }
+
+            // Unified staggered word-by-word kinetic renderer for editorial-duo, word-pop, mask-rise, and fade
+            const wordsPerLine = fitted.lines.map((l) => l.split(/\s+/).filter(Boolean));
+            const totalWords = Math.max(1, wordsPerLine.reduce((sum, ws) => sum + ws.length, 0));
+            const edPreset = TYPOGRAPHY_PRESETS["editorial-noir"];
+            let wordCounter = 0;
 
             return (
               <div
                 key={clip.id}
+                className="relative"
                 style={{
-                  color,
-                  fontWeight: weight,
-                  fontSize: `${fitted.fontSizePx}px`,
-                  lineHeight: EDITORIAL_LINE_HEIGHT,
-                  letterSpacing: "0.025em",
                   maxWidth: `${Math.round(EDITORIAL_MAX_WIDTH_RATIO * 100)}%`,
-                  overflowWrap: "normal",
-                  wordBreak: "normal",
-                  textTransform:
-                    transform === "uppercase" || transform === "lowercase"
-                      ? transform
-                      : transform === "title"
-                        ? "capitalize"
-                        : "none",
-                  opacity: motionState.opacity,
-                  transform: `translateY(${motionState.translateYPx.toFixed(1)}px) scale(${motionState.scale.toFixed(3)})`,
-                  textShadow: "0 2px 12px rgba(6,8,12,0.58)",
+                  opacity: kinetic.opacity,
+                  transform: `translate(${previewSwayX.toFixed(1)}px, ${(previewSwayY + previewExitShiftY).toFixed(1)}px) scale(${kinetic.beatScale.toFixed(3)})`,
+                  lineHeight,
+                  ...sharedTextDecor,
                 }}
               >
-                {fitted.lines.map((line, idx) => (
-                  <div key={`${clip.id}_${idx}`} className="whitespace-pre">
-                    {line}
+                {wordsPerLine.map((words, lIdx) => (
+                  <div
+                    key={`${clip.id}_kl_${lIdx}`}
+                    className={`flex flex-wrap items-baseline justify-center ${
+                      animationStyle === "mask-rise" ? "overflow-hidden" : ""
+                    }`}
+                  >
+                    {words.map((word, wIdx) => {
+                      const entry = computeWordEntryState(
+                        kinetic.elapsedMs,
+                        wordCounter,
+                        totalWords,
+                        kinetic.durationMs
+                      );
+                      wordCounter++;
+                      const isLast = wIdx === words.length - 1;
+                      const isDuoItalic =
+                        animationStyle === "editorial-duo" &&
+                        (lIdx === 0 || (wordsPerLine.length === 1 && wIdx === words.length - 1 && words.length > 1));
+                      const isAccent =
+                        animationStyle === "editorial-duo"
+                          ? isDuoItalic
+                          : animationStyle === "word-pop"
+                            ? lIdx === 0 && wIdx === 0 && totalWords > 2
+                            : lIdx === 0 && wordsPerLine.length > 1;
+                      const wordFontSize = isDuoItalic
+                        ? Math.round(fitted.fontSizePx * 1.12)
+                        : fitted.fontSizePx;
+                      const wordItalic = animationStyle === "editorial-duo" ? isDuoItalic : Boolean(preset.italic);
+                      // Explicit real space + italic optical trailing buffer so words NEVER collide
+                      const gapAfterPx = isLast
+                        ? 0
+                        : Math.max(fitted.fontSizePx * 0.28, wordFontSize * 0.28) +
+                          (wordItalic ? fitted.fontSizePx * 0.08 : 0) +
+                          previewTrackingSpreadPx * 0.5;
+
+                      return (
+                        <span
+                          key={`${clip.id}_kw_${lIdx}_${wIdx}`}
+                          style={{
+                            display: "inline-block",
+                            fontFamily:
+                              animationStyle === "editorial-duo"
+                                ? isDuoItalic
+                                  ? buildPresetFontStack(edPreset)
+                                  : '"Plus Jakarta Sans", "Inter", system-ui, sans-serif'
+                                : fontStack,
+                            fontStyle: wordItalic ? "italic" : "normal",
+                            fontWeight: animationStyle === "editorial-duo" ? (isDuoItalic ? 400 : 700) : weight,
+                            fontSize: `${wordFontSize}px`,
+                            letterSpacing: `calc(${preset.letterSpacingEm}em + ${previewTrackingSpreadPx.toFixed(2)}px)`,
+                            textTransform: isDuoItalic ? "none" : textTransformCss,
+                            color: isAccent ? accentHex : color,
+                            opacity: entry.opacity,
+                            filter: entry.blurPx > 0.35 ? `blur(${entry.blurPx.toFixed(1)}px)` : "none",
+                            marginRight: `${gapAfterPx.toFixed(2)}px`,
+                            transform: `translateY(${(entry.translateYPx * motionScale).toFixed(1)}px) scale(${entry.scale.toFixed(3)})`,
+                          }}
+                        >
+                          {word}
+                        </span>
+                      );
+                    })}
                   </div>
                 ))}
               </div>

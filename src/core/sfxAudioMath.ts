@@ -1,4 +1,4 @@
-import type { TimelineClip } from "../schemas/timeline";
+import type { TimelineClip, TimelineState } from "../schemas/timeline.ts";
 
 export type SynthSfxCategory =
   | "whoosh"
@@ -120,6 +120,58 @@ export function normalizeSfxParams(clip: TimelineClip): NormalizedSfxPlaybackPar
     intensity: typeof clip.params.intensity === "number" ? clip.params.intensity : 0.7,
     muted: Boolean(clip.params.muted),
   };
+}
+
+export interface ExportSfxCue {
+  clipId: string;
+  delaySec: number;
+  params: NormalizedSfxPlaybackParams;
+  linearGain: number;
+}
+
+/**
+ * Returns active, unmuted SFX/audio track cues whose startMs lies within
+ * [rangeStartMs, rangeEndMs), sorted chronologically with bounded durations.
+ */
+export function collectExportSfxCues(
+  timeline: TimelineState,
+  rangeStartMs: number,
+  rangeEndMs: number
+): ExportSfxCue[] {
+  const safeStart = Number.isFinite(rangeStartMs) ? Math.max(0, rangeStartMs) : 0;
+  const safeEnd = Number.isFinite(rangeEndMs) ? Math.max(safeStart, rangeEndMs) : safeStart;
+  if (safeEnd <= safeStart) return [];
+
+  const cues: ExportSfxCue[] = [];
+  for (const track of timeline.tracks) {
+    if (track.muted) continue;
+    if (track.id !== "trk_sfx" && track.kind !== "sfx" && track.kind !== "audio") continue;
+
+    for (const clip of track.clips) {
+      if (clip.startMs < safeStart || clip.startMs >= safeEnd) continue;
+      const params = normalizeSfxParams(clip);
+      if (params.muted || params.category === "silence") continue;
+      const linearGain = dbToLinearGain(params.volumeDb, params.intensity);
+      if (linearGain <= 0.0005) continue;
+
+      const remainingRangeMs = Math.max(60, Math.round(safeEnd - clip.startMs));
+      const boundedDurationMs = Math.min(params.durationMs, remainingRangeMs);
+      const delaySec = Number(((clip.startMs - safeStart) / 1000).toFixed(4));
+
+      cues.push({
+        clipId: clip.id,
+        delaySec,
+        params: {
+          ...params,
+          durationMs: boundedDurationMs,
+        },
+        linearGain,
+      });
+    }
+  }
+
+  cues.sort((a, b) => a.delaySec - b.delaySec);
+  return cues;
 }
 
 /**

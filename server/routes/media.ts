@@ -9,10 +9,118 @@ import type {
   StockMediaProvider,
   StockMediaType,
 } from "../../src/schemas/media.ts";
-import { validateProxyMediaUrl } from "../../src/core/mediaKeywords.ts";
+import {
+  validateProxyMediaUrl,
+  validateUnsplashDownloadUrl,
+} from "../../src/core/mediaKeywords.ts";
 
 const SEARCH_TIMEOUT_MS = 10_000;
 const PROXY_TIMEOUT_MS = 15_000;
+const SEARCH_CACHE_TTL_MS = 10 * 60_000;
+const SEARCH_CACHE_MAX_ENTRIES = 100;
+export const UNSPLASH_HOURLY_CAP = 45;
+export const UNSPLASH_MIN_REMAINING_BUFFER = 5;
+const ONE_HOUR_MS = 60 * 60_000;
+
+export interface UnsplashRateLimiter {
+  canRequest: (nowMs?: number) => { allowed: boolean; reason?: string; remaining?: number };
+  recordRequest: (remainingHeader?: string | null, status?: number, nowMs?: number) => void;
+  getUsedInWindow: (nowMs?: number) => number;
+}
+
+/**
+ * Pure rolling 1-hour Unsplash rate budget guard enforcing <=45 req/hr
+ * and honoring Unsplash's X-Ratelimit-Remaining header with a safe reserve buffer.
+ */
+export function createUnsplashRateLimiter(
+  hourlyCap = UNSPLASH_HOURLY_CAP,
+  minRemainingBuffer = UNSPLASH_MIN_REMAINING_BUFFER
+): UnsplashRateLimiter {
+  let timestamps: number[] = [];
+  let lastRemaining: number | null = null;
+  let lastRemainingAt = 0;
+  let blockedUntilMs = 0;
+
+  const prune = (nowMs: number) => {
+    const cutoff = nowMs - ONE_HOUR_MS;
+    timestamps = timestamps.filter((t) => t > cutoff);
+    if (lastRemaining !== null && nowMs - lastRemainingAt > ONE_HOUR_MS) {
+      lastRemaining = null;
+    }
+  };
+
+  return {
+    canRequest(nowMs = Date.now()) {
+      prune(nowMs);
+      if (nowMs < blockedUntilMs) {
+        return {
+          allowed: false,
+          reason: "Unsplash rate limit cooldown active — serving keyless Openverse instead.",
+          remaining: 0,
+        };
+      }
+      if (timestamps.length >= hourlyCap) {
+        return {
+          allowed: false,
+          reason: `Unsplash hourly safety cap (${hourlyCap}/hr) reached — serving keyless Openverse instead.`,
+          remaining: 0,
+        };
+      }
+      if (lastRemaining !== null && lastRemaining <= minRemainingBuffer) {
+        return {
+          allowed: false,
+          reason: `Unsplash rate-limit reserve reached (${lastRemaining} remaining) — serving keyless Openverse instead.`,
+          remaining: lastRemaining,
+        };
+      }
+      return {
+        allowed: true,
+        remaining: lastRemaining ?? Math.max(0, hourlyCap - timestamps.length),
+      };
+    },
+    recordRequest(remainingHeader?: string | null, status?: number, nowMs = Date.now()) {
+      prune(nowMs);
+      timestamps.push(nowMs);
+      if (typeof remainingHeader === "string" && remainingHeader.trim() !== "") {
+        const parsed = Number(remainingHeader);
+        if (Number.isFinite(parsed) && parsed >= 0) {
+          lastRemaining = Math.floor(parsed);
+          lastRemainingAt = nowMs;
+        }
+      }
+      if (status === 429) {
+        lastRemaining = null;
+        lastRemainingAt = 0;
+        blockedUntilMs = nowMs + 15 * 60_000;
+      }
+    },
+    getUsedInWindow(nowMs = Date.now()) {
+      prune(nowMs);
+      return timestamps.length;
+    },
+  };
+}
+
+const unsplashLimiter = createUnsplashRateLimiter();
+const searchCache = new Map<string, { expiresAt: number; payload: MediaSearchResponse }>();
+
+function getCachedSearch(key: string): MediaSearchResponse | null {
+  const hit = searchCache.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.expiresAt) {
+    searchCache.delete(key);
+    return null;
+  }
+  return hit.payload;
+}
+
+function setCachedSearch(key: string, payload: MediaSearchResponse): void {
+  if (searchCache.size >= SEARCH_CACHE_MAX_ENTRIES) {
+    const oldestKey = searchCache.keys().next().value;
+    if (oldestKey) searchCache.delete(oldestKey);
+  }
+  searchCache.set(key, { expiresAt: Date.now() + SEARCH_CACHE_TTL_MS, payload });
+}
 
 function getPexelsKey(): string {
   return (process.env.PEXELS_API_KEY ?? "").trim();
@@ -33,13 +141,27 @@ function isAbortError(err: unknown): boolean {
   );
 }
 
-async function fetchJsonWithTimeout(url: string, headers: Record<string, string>, timeoutMs: number): Promise<globalThis.Response> {
+async function fetchJsonWithTimeout(
+  url: string,
+  headers: Record<string, string>,
+  timeoutMs: number,
+  externalSignal?: AbortSignal
+): Promise<globalThis.Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
   try {
     return await fetch(url, { headers, signal: controller.signal });
   } finally {
     clearTimeout(timer);
+    externalSignal?.removeEventListener("abort", onExternalAbort);
   }
 }
 
@@ -114,7 +236,8 @@ async function searchPexels(
   type: "video" | "image" | "both",
   orientation: StockMediaOrientation,
   perPage: number,
-  apiKey: string
+  apiKey: string,
+  signal?: AbortSignal
 ): Promise<{ items: StockMediaAsset[]; warning?: string }> {
   const items: StockMediaAsset[] = [];
   const warnings: string[] = [];
@@ -127,7 +250,7 @@ async function searchPexels(
     const url = `https://api.pexels.com/videos/search?query=${encodeURIComponent(query)}&orientation=${orientation}&per_page=${count}`;
     tasks.push(
       (async () => {
-        const res = await fetchJsonWithTimeout(url, headers, SEARCH_TIMEOUT_MS);
+        const res = await fetchJsonWithTimeout(url, headers, SEARCH_TIMEOUT_MS, signal);
         if (res.status === 429) {
           warnings.push("Pexels video rate limit reached (HTTP 429).");
           return;
@@ -163,7 +286,7 @@ async function searchPexels(
     const url = `https://api.pexels.com/v1/search?query=${encodeURIComponent(query)}&orientation=${orientation}&per_page=${count}`;
     tasks.push(
       (async () => {
-        const res = await fetchJsonWithTimeout(url, headers, SEARCH_TIMEOUT_MS);
+        const res = await fetchJsonWithTimeout(url, headers, SEARCH_TIMEOUT_MS, signal);
         if (res.status === 429) {
           warnings.push("Pexels image rate limit reached (HTTP 429).");
           return;
@@ -241,7 +364,8 @@ async function searchPixabay(
   type: "video" | "image" | "both",
   orientation: StockMediaOrientation,
   perPage: number,
-  apiKey: string
+  apiKey: string,
+  signal?: AbortSignal
 ): Promise<{ items: StockMediaAsset[]; warning?: string }> {
   const items: StockMediaAsset[] = [];
   const warnings: string[] = [];
@@ -249,11 +373,11 @@ async function searchPixabay(
   const tasks: Array<Promise<void>> = [];
 
   if (type === "video" || type === "both") {
-    const count = Math.max(3, Math.min(12, type === "both" ? Math.ceil(perPage / 2) : perPage));
+    const count = Math.max(3, Math.min(15, type === "both" ? Math.ceil(perPage / 2) : perPage));
     const url = `https://pixabay.com/api/videos/?key=${encodeURIComponent(apiKey)}&q=${encodeURIComponent(query)}&per_page=${count}&safesearch=true`;
     tasks.push(
       (async () => {
-        const res = await fetchJsonWithTimeout(url, {}, SEARCH_TIMEOUT_MS);
+        const res = await fetchJsonWithTimeout(url, {}, SEARCH_TIMEOUT_MS, signal);
         if (res.status === 429) {
           warnings.push("Pixabay video rate limit reached (HTTP 429).");
           return;
@@ -294,11 +418,11 @@ async function searchPixabay(
   }
 
   if (type === "image" || type === "both") {
-    const count = Math.max(3, Math.min(12, type === "both" ? Math.ceil(perPage / 2) : perPage));
+    const count = Math.max(3, Math.min(15, type === "both" ? Math.ceil(perPage / 2) : perPage));
     const url = `https://pixabay.com/api/?key=${encodeURIComponent(apiKey)}&q=${encodeURIComponent(query)}&image_type=photo&orientation=${pxOrientation}&per_page=${count}&safesearch=true`;
     tasks.push(
       (async () => {
-        const res = await fetchJsonWithTimeout(url, {}, SEARCH_TIMEOUT_MS);
+        const res = await fetchJsonWithTimeout(url, {}, SEARCH_TIMEOUT_MS, signal);
         if (res.status === 429) {
           warnings.push("Pixabay image rate limit reached (HTTP 429).");
           return;
@@ -349,11 +473,12 @@ interface OpenverseResult {
 async function searchOpenverse(
   query: string,
   orientation: StockMediaOrientation,
-  perPage: number
+  perPage: number,
+  signal?: AbortSignal
 ): Promise<{ items: StockMediaAsset[]; warning?: string }> {
   const aspectRatio =
     orientation === "portrait" ? "tall" : orientation === "landscape" ? "wide" : "square";
-  const count = Math.max(1, Math.min(12, perPage));
+  const count = Math.max(1, Math.min(15, perPage));
   const url = `https://api.openverse.org/v1/images/?q=${encodeURIComponent(query)}&page_size=${count}&aspect_ratio=${aspectRatio}`;
 
   const res = await fetchJsonWithTimeout(
@@ -362,7 +487,8 @@ async function searchOpenverse(
       Accept: "application/json",
       "User-Agent": "FrameVault/1.0 (+https://openverse.org)",
     },
-    SEARCH_TIMEOUT_MS
+    SEARCH_TIMEOUT_MS,
+    signal
   );
   if (res.status === 429) {
     return { items: [], warning: "Openverse rate limit reached (HTTP 429)." };
@@ -421,6 +547,7 @@ interface UnsplashPhoto {
   };
   links?: {
     html?: string;
+    download_location?: string;
   };
   user?: {
     name?: string;
@@ -431,11 +558,17 @@ async function searchUnsplash(
   query: string,
   orientation: StockMediaOrientation,
   perPage: number,
-  apiKey: string
+  apiKey: string,
+  signal?: AbortSignal
 ): Promise<{ items: StockMediaAsset[]; warning?: string }> {
+  const budget = unsplashLimiter.canRequest();
+  if (!budget.allowed) {
+    return { items: [], warning: budget.reason };
+  }
+
   const unOrientation =
     orientation === "portrait" ? "portrait" : orientation === "landscape" ? "landscape" : "squarish";
-  const count = Math.max(1, Math.min(12, perPage));
+  const count = Math.max(1, Math.min(15, perPage));
   const url = `https://api.unsplash.com/search/photos?query=${encodeURIComponent(query)}&per_page=${count}&orientation=${unOrientation}`;
 
   const res = await fetchJsonWithTimeout(
@@ -444,10 +577,13 @@ async function searchUnsplash(
       Authorization: `Client-ID ${apiKey}`,
       "Accept-Version": "v1",
     },
-    SEARCH_TIMEOUT_MS
+    SEARCH_TIMEOUT_MS,
+    signal
   );
+  unsplashLimiter.recordRequest(res.headers.get("x-ratelimit-remaining"), res.status);
+
   if (res.status === 429) {
-    return { items: [], warning: "Unsplash rate limit reached (HTTP 429)." };
+    return { items: [], warning: "Unsplash rate limit reached (HTTP 429) — serving keyless Openverse instead." };
   }
   if (!res.ok) {
     return { items: [], warning: `Unsplash search failed (HTTP ${res.status}).` };
@@ -460,6 +596,10 @@ async function searchUnsplash(
     const mediaUrl = p.urls?.regular || p.urls?.small;
     const thumbnailUrl = p.urls?.small || p.urls?.thumb || mediaUrl;
     if (!p.id || !mediaUrl || !thumbnailUrl) continue;
+    const downloadLoc =
+      typeof p.links?.download_location === "string" && validateUnsplashDownloadUrl(p.links.download_location).ok
+        ? p.links.download_location
+        : undefined;
     items.push({
       id: `unsplash_i_${p.id}`,
       provider: "unsplash",
@@ -472,10 +612,68 @@ async function searchUnsplash(
       authorName: p.user?.name?.trim() || "Unsplash Photographer",
       sourceUrl: p.links?.html || "https://unsplash.com",
       license: "Unsplash License",
+      ...(downloadLoc ? { downloadLocation: downloadLoc } : {}),
     });
   }
 
   return { items };
+}
+
+/**
+ * Triggers Unsplash's required download_location tracking ping server-side
+ * without ever exposing UNSPLASH_ACCESS_KEY to the browser.
+ */
+export async function handleUnsplashDownload(req: Request, res: Response): Promise<void> {
+  const unsplashKey = getUnsplashKey();
+  if (!unsplashKey) {
+    res.status(200).json({ ok: false, skipped: "not_configured" });
+    return;
+  }
+
+  const body = req.body as { downloadLocation?: unknown } | undefined;
+  const rawUrl = typeof body?.downloadLocation === "string" ? body.downloadLocation : "";
+  const validated = validateUnsplashDownloadUrl(rawUrl);
+  if (!validated.ok) {
+    res.status(400).json({ error: "INVALID_DOWNLOAD_LOCATION", message: validated.error });
+    return;
+  }
+
+  const budget = unsplashLimiter.canRequest();
+  if (!budget.allowed) {
+    res.status(200).json({ ok: false, skipped: "rate_budget" });
+    return;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8_000);
+  const onClose = () => {
+    if (!res.writableEnded) {
+      controller.abort();
+    }
+  };
+  res.on("close", onClose);
+  try {
+    const resp = await fetch(validated.url, {
+      method: "GET",
+      redirect: "manual",
+      headers: {
+        Authorization: `Client-ID ${unsplashKey}`,
+        "Accept-Version": "v1",
+      },
+      signal: controller.signal,
+    });
+    unsplashLimiter.recordRequest(resp.headers.get("x-ratelimit-remaining"), resp.status);
+    if (!controller.signal.aborted && !res.writableEnded && !res.headersSent) {
+      res.status(200).json({ ok: resp.ok, status: resp.status });
+    }
+  } catch {
+    if (!controller.signal.aborted && !res.writableEnded && !res.headersSent) {
+      res.status(200).json({ ok: false, skipped: "upstream_error" });
+    }
+  } finally {
+    clearTimeout(timer);
+    res.off("close", onClose);
+  }
 }
 
 export function handleMediaStatus(_req: Request, res: Response): void {
@@ -510,105 +708,137 @@ export async function handleMediaSearch(req: Request, res: Response): Promise<vo
     rawOrientation === "square" || rawOrientation === "landscape" ? rawOrientation : "portrait";
 
   const parsedPerPage = Number(req.query.perPage ?? 8);
-  const perPage = Math.max(1, Math.min(12, Number.isFinite(parsedPerPage) ? Math.round(parsedPerPage) : 8));
+  const perPage = Math.max(1, Math.min(15, Number.isFinite(parsedPerPage) ? Math.round(parsedPerPage) : 8));
 
-  const providersUsed: StockMediaProvider[] = [];
-  const warnings: string[] = [];
-  const tasks: Array<Promise<{ items: StockMediaAsset[]; warning?: string }>> = [];
-
-  if (pexelsKey) {
-    providersUsed.push("pexels");
-    tasks.push(
-      searchPexels(query, type, orientation, perPage, pexelsKey).catch((err) => ({
-        items: [],
-        warning: isAbortError(err)
-          ? "Pexels search timed out after 10s."
-          : "Pexels search failed upstream.",
-      }))
-    );
-  }
-  if (pixabayKey) {
-    providersUsed.push("pixabay");
-    tasks.push(
-      searchPixabay(query, type, orientation, perPage, pixabayKey).catch((err) => ({
-        items: [],
-        warning: isAbortError(err)
-          ? "Pixabay search timed out after 10s."
-          : "Pixabay search failed upstream.",
-      }))
-    );
+  const normalizedCacheQuery = query.toLowerCase().replace(/\s+/g, " ").trim();
+  const cacheKey = `${normalizedCacheQuery}|${type}|${orientation}|${perPage}`;
+  const cached = getCachedSearch(cacheKey);
+  if (cached) {
+    res.json({ ...cached, cached: true });
+    return;
   }
 
-  // Unsplash & keyless Openverse serve images cleanly on "image" or "both" (or when no video keys exist)
-  const includePhotos = type === "image" || type === "both" || (!pexelsKey && !pixabayKey);
-  if (includePhotos && unsplashKey) {
-    providersUsed.push("unsplash");
-    tasks.push(
-      searchUnsplash(query, orientation, perPage, unsplashKey).catch((err) => ({
-        items: [],
-        warning: isAbortError(err)
-          ? "Unsplash search timed out after 10s."
-          : "Unsplash search failed upstream.",
-      }))
-    );
-  }
-  if (includePhotos) {
-    providersUsed.push("openverse");
-    tasks.push(
-      searchOpenverse(query, orientation, perPage).catch((err) => ({
-        items: [],
-        warning: isAbortError(err)
-          ? "Openverse search timed out after 10s."
-          : "Openverse search failed upstream.",
-      }))
-    );
-  }
-
-  if (type === "video" && !pexelsKey && !pixabayKey) {
-    warnings.push("No video API key set (PEXELS_API_KEY / PIXABAY_API_KEY) — showing keyless Openverse photos instead.");
-  }
-
-  const settled = await Promise.all(tasks);
-  const merged: StockMediaAsset[] = [];
-  const seenIds = new Set<string>();
-  const seenUrls = new Set<string>();
-
-  for (const bucket of settled) {
-    if (bucket.warning) warnings.push(bucket.warning);
-    for (const item of bucket.items) {
-      if (seenIds.has(item.id) || seenUrls.has(item.mediaUrl)) continue;
-      seenIds.add(item.id);
-      seenUrls.add(item.mediaUrl);
-      merged.push(item);
+  const reqAbortController = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) {
+      reqAbortController.abort();
     }
-  }
-
-  // Interleave videos/providers slightly while respecting cap
-  const sorted = merged.slice(0, Math.min(24, perPage * 2));
-
-  if (sorted.length === 0 && warnings.length > 0 && warnings.every((w) => /429/.test(w))) {
-    res.status(429).json({
-      error: "RATE_LIMITED",
-      message: warnings.join(" "),
-    });
-    return;
-  }
-
-  if (sorted.length === 0 && warnings.length > 0 && warnings.every((w) => /failed|timed out/i.test(w))) {
-    res.status(502).json({
-      error: "UPSTREAM_ERROR",
-      message: warnings.join(" "),
-    });
-    return;
-  }
-
-  const payload: MediaSearchResponse = {
-    query,
-    results: sorted,
-    providersUsed,
-    ...(warnings.length > 0 ? { warnings } : {}),
   };
-  res.json(payload);
+  res.on("close", onClose);
+
+  try {
+    const providersUsed: StockMediaProvider[] = [];
+    const warnings: string[] = [];
+    const tasks: Array<Promise<{ items: StockMediaAsset[]; warning?: string }>> = [];
+
+    if (pexelsKey) {
+      providersUsed.push("pexels");
+      tasks.push(
+        searchPexels(query, type, orientation, perPage, pexelsKey, reqAbortController.signal).catch((err) => ({
+          items: [],
+          warning: isAbortError(err)
+            ? "Pexels search timed out after 10s."
+            : "Pexels search failed upstream.",
+        }))
+      );
+    }
+    if (pixabayKey) {
+      providersUsed.push("pixabay");
+      tasks.push(
+        searchPixabay(query, type, orientation, perPage, pixabayKey, reqAbortController.signal).catch((err) => ({
+          items: [],
+          warning: isAbortError(err)
+            ? "Pixabay search timed out after 10s."
+            : "Pixabay search failed upstream.",
+        }))
+      );
+    }
+
+    // Unsplash & keyless Openverse serve images cleanly on "image" or "both" (or when no video keys exist)
+    const includePhotos = type === "image" || type === "both" || (!pexelsKey && !pixabayKey);
+    if (includePhotos && unsplashKey) {
+      const budget = unsplashLimiter.canRequest();
+      if (budget.allowed) {
+        providersUsed.push("unsplash");
+        tasks.push(
+          searchUnsplash(query, orientation, perPage, unsplashKey, reqAbortController.signal).catch((err) => ({
+            items: [],
+            warning: isAbortError(err)
+              ? "Unsplash search timed out after 10s."
+              : "Unsplash search failed upstream.",
+          }))
+        );
+      } else if (budget.reason) {
+        warnings.push(budget.reason);
+      }
+    }
+    if (includePhotos) {
+      providersUsed.push("openverse");
+      tasks.push(
+        searchOpenverse(query, orientation, perPage, reqAbortController.signal).catch((err) => ({
+          items: [],
+          warning: isAbortError(err)
+            ? "Openverse search timed out after 10s."
+            : "Openverse search failed upstream.",
+        }))
+      );
+    }
+
+    if (type === "video" && !pexelsKey && !pixabayKey) {
+      warnings.push("No video API key set (PEXELS_API_KEY / PIXABAY_API_KEY) — showing keyless Openverse photos instead.");
+    }
+
+    const settled = await Promise.all(tasks);
+    if (reqAbortController.signal.aborted || res.writableEnded || res.headersSent) {
+      return;
+    }
+
+    const merged: StockMediaAsset[] = [];
+    const seenIds = new Set<string>();
+    const seenUrls = new Set<string>();
+
+    for (const bucket of settled) {
+      if (bucket.warning) warnings.push(bucket.warning);
+      for (const item of bucket.items) {
+        if (seenIds.has(item.id) || seenUrls.has(item.mediaUrl)) continue;
+        seenIds.add(item.id);
+        seenUrls.add(item.mediaUrl);
+        merged.push(item);
+      }
+    }
+
+    // Keep up to 30 unique items across providers when perPage is 15
+    const sorted = merged.slice(0, Math.min(30, perPage * 2));
+
+    if (sorted.length === 0 && warnings.length > 0 && warnings.every((w) => /429/.test(w))) {
+      res.status(429).json({
+        error: "RATE_LIMITED",
+        message: warnings.join(" "),
+      });
+      return;
+    }
+
+    if (sorted.length === 0 && warnings.length > 0 && warnings.every((w) => /failed|timed out/i.test(w))) {
+      res.status(502).json({
+        error: "UPSTREAM_ERROR",
+        message: warnings.join(" "),
+      });
+      return;
+    }
+
+    const payload: MediaSearchResponse = {
+      query,
+      results: sorted,
+      providersUsed,
+      ...(warnings.length > 0 ? { warnings } : {}),
+    };
+    if (sorted.length > 0) {
+      setCachedSearch(cacheKey, payload);
+    }
+    res.json(payload);
+  } finally {
+    res.off("close", onClose);
+  }
 }
 
 /**

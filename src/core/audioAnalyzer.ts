@@ -12,6 +12,212 @@ export const MIN_BEAT_GAP_MS = 350;
 export const MAX_BEAT_MARKERS = 60;
 
 /**
+ * Strips download-site noise, video/lyric labels, extensions, underscores,
+ * and repeated hyphens so filenames never pollute prompts or UI labels.
+ */
+export function cleanSongTitle(fileName: string): string {
+  const withoutExt = String(fileName ?? "")
+    .trim()
+    .replace(/\.[a-z0-9]{2,5}$/i, "");
+
+  let cleaned = withoutExt
+    // Drop bracketed/parenthesized noise tags (e.g. [Official Video], (vidssave.com), [dQw4w9WgXcQ])
+    .replace(
+      /[\[(][^\]\)]*(?:vidssave|y2mate|ssstik|snaptik|savefrom|ytmp3|mp3juice|official|lyric|music\s*video|visualizer|audio|remaster|hd|4k|1080p|720p|hq|320\s*kbps|128\s*kbps|www\.|\.com|\.net|\.org)[^\]\)]*[\])]/gi,
+      " "
+    )
+    // Remove bare YouTube-style ID brackets like [abc123XYZ_-]
+    .replace(/\[[a-zA-Z0-9_-]{8,14}\]/g, " ")
+    // Replace underscores and separating dots/tildes with spaces
+    .replace(/[_~]+/g, " ")
+    .replace(/(?<=\w)\.(?=\w)/g, " ")
+    // Strip known download site domains/tokens and generic video labels
+    .replace(/\b(?:https?:\/\/\S+|www\.\S+)\b/gi, " ")
+    .replace(
+      /\b(?:vidssave(?:\.com)?|y2mate(?:\.com|\.is)?|ssstik(?:\.io)?|snaptik(?:\.app)?|savefrom(?:\.net)?|ytmp3(?:\.cc)?|mp3juice(?:\.cc)?|official\s+music\s+video|official\s+lyric\s+video|official\s+video|official\s+audio|music\s+video|lyric\s+video|lyrics\s+video|lyrics|visualizer|full\s+audio|audio\s+only|remastered|320kbps|128kbps|1080p|720p|4k|hd|hq)\b/gi,
+      " "
+    )
+    // Strip stray empty brackets left behind
+    .replace(/[\[\]()]/g, " ")
+    // Normalize repeated hyphens/dashes into a single spaced separator
+    .replace(/\s*[-–—]{2,}\s*/g, " - ")
+    .replace(/\s*[-–—]\s*[-–—]\s*/g, " - ")
+    .replace(/\s+/g, " ")
+    // Trim dangling separators/punctuation on edges
+    .replace(/^[\s\-–—|:.,]+|[\s\-–—|:.,]+$/g, "")
+    .trim();
+
+  if (!cleaned) return "Untitled Track";
+  return cleaned;
+}
+
+/**
+ * Deterministically picks the highest-energy viral Reel window of length targetDurationMs
+ * using energyBuckets, section roles (strongly favoring drop & build->drop), and beat density.
+ */
+export function pickViralWindow(
+  profile: AudioSongProfile,
+  targetDurationMs: number
+): { startMs: number; endMs: number; reason: string } {
+  const safeDuration = Math.max(1_000, Math.round(profile.durationMs));
+  const safeTarget = Math.round(targetDurationMs);
+
+  if (!Number.isFinite(targetDurationMs) || safeTarget <= 0 || safeTarget >= safeDuration) {
+    return {
+      startMs: 0,
+      endMs: safeDuration,
+      reason: "Full track selected",
+    };
+  }
+
+  const maxStart = Math.max(0, safeDuration - safeTarget);
+  const buckets = profile.energyBuckets.length > 0 ? profile.energyBuckets : [0.5];
+  const bucketMs = safeDuration / buckets.length;
+  const beats = profile.beatMarkersMs ?? [];
+  const sections = profile.sections ?? [];
+
+  // Build candidate start timestamps: 1s grid + section-aligned starts (drop and build->drop lead-ins)
+  const candidateSet = new Set<number>([0, maxStart]);
+  const stepMs = 1_000;
+  for (let s = 0; s <= maxStart; s += stepMs) {
+    candidateSet.add(s);
+  }
+  for (let i = 0; i < sections.length; i++) {
+    const sec = sections[i];
+    const prev = i > 0 ? sections[i - 1] : undefined;
+    if (sec.role === "drop") {
+      candidateSet.add(Math.max(0, Math.min(maxStart, Math.round(sec.startMs))));
+      // Also test a 3-5s lead-in so build->drop payoff lands cleanly near the start
+      candidateSet.add(Math.max(0, Math.min(maxStart, Math.round(sec.startMs - Math.min(4_000, safeTarget * 0.2)))));
+      if (prev && prev.role === "build") {
+        candidateSet.add(Math.max(0, Math.min(maxStart, Math.round(prev.startMs))));
+      }
+    }
+  }
+
+  const candidates = Array.from(candidateSet).sort((a, b) => a - b);
+
+  // Precompute max beat count in any candidate window for normalized beat density scoring
+  let maxBeatsInWindow = 0;
+  const beatCounts = new Map<number, number>();
+  for (const wStart of candidates) {
+    const wEnd = wStart + safeTarget;
+    let count = 0;
+    for (const b of beats) {
+      if (b >= wStart && b <= wEnd) count++;
+    }
+    beatCounts.set(wStart, count);
+    if (count > maxBeatsInWindow) maxBeatsInWindow = count;
+  }
+
+  let bestStart = 0;
+  let bestScore = -Infinity;
+  let bestHasBuildToDrop = false;
+  let bestDropRatio = 0;
+  let bestBeatNorm = 0;
+
+  for (const wStart of candidates) {
+    const wEnd = wStart + safeTarget;
+
+    // 1. Average normalized RMS energy across overlapping buckets
+    let energyWeighted = 0;
+    let energyWeight = 0;
+    const firstB = Math.max(0, Math.floor(wStart / bucketMs));
+    const lastB = Math.min(buckets.length - 1, Math.floor((wEnd - 1) / bucketMs));
+    for (let b = firstB; b <= lastB; b++) {
+      const bStart = b * bucketMs;
+      const bEnd = (b + 1) * bucketMs;
+      const overlap = Math.max(0, Math.min(wEnd, bEnd) - Math.max(wStart, bStart));
+      if (overlap > 0) {
+        energyWeighted += (buckets[b] ?? 0) * overlap;
+        energyWeight += overlap;
+      }
+    }
+    const avgEnergy = energyWeight > 0 ? energyWeighted / energyWeight : 0;
+
+    // 2. Section role weighting (strongly favor drop + build->drop transition)
+    let dropOverlap = 0;
+    let buildOverlap = 0;
+    let verseOverlap = 0;
+    let introOutroOverlap = 0;
+    let hasBuildToDrop = false;
+
+    for (let i = 0; i < sections.length; i++) {
+      const sec = sections[i];
+      const overlap = Math.max(0, Math.min(wEnd, sec.endMs) - Math.max(wStart, sec.startMs));
+      if (overlap <= 0) continue;
+
+      if (sec.role === "drop") dropOverlap += overlap;
+      else if (sec.role === "build") buildOverlap += overlap;
+      else if (sec.role === "verse") verseOverlap += overlap;
+      else introOutroOverlap += overlap;
+
+      if (i > 0) {
+        const prev = sections[i - 1];
+        if (prev.role === "build" && sec.role === "drop") {
+          const transitionMs = sec.startMs;
+          // Reward build->drop transition occurring inside the window, especially before 70% mark
+          if (transitionMs >= wStart && transitionMs <= wStart + safeTarget * 0.78) {
+            hasBuildToDrop = true;
+          }
+        }
+      }
+    }
+
+    const dropRatio = dropOverlap / safeTarget;
+    const buildRatio = buildOverlap / safeTarget;
+    const verseRatio = verseOverlap / safeTarget;
+    const introOutroRatio = introOutroOverlap / safeTarget;
+
+    // 3. Beat density inside window
+    const beatCount = beatCounts.get(wStart) ?? 0;
+    const beatNorm = maxBeatsInWindow > 0 ? beatCount / maxBeatsInWindow : 0;
+
+    // Slight nudge favoring earlier hook positions only on near-ties
+    const earlyTieBreak = 1 - (wStart / Math.max(1, maxStart)) * 0.01;
+
+    const score =
+      avgEnergy * 42 +
+      dropRatio * 48 +
+      (hasBuildToDrop ? 26 : 0) +
+      buildRatio * 14 +
+      verseRatio * 6 -
+      introOutroRatio * 14 +
+      beatNorm * 20 +
+      earlyTieBreak;
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestStart = wStart;
+      bestHasBuildToDrop = hasBuildToDrop;
+      bestDropRatio = dropRatio;
+      bestBeatNorm = beatNorm;
+    }
+  }
+
+  let reason: string;
+  if (bestHasBuildToDrop && bestBeatNorm >= 0.7) {
+    reason = "Build-to-drop payoff + peak beat density";
+  } else if (bestHasBuildToDrop) {
+    reason = "Build-to-drop transition + high energy";
+  } else if (bestDropRatio >= 0.35 && bestBeatNorm >= 0.75) {
+    reason = "Strongest drop + peak beat density";
+  } else if (bestDropRatio >= 0.2) {
+    reason = "Strongest drop + peak loudness";
+  } else if (bestBeatNorm >= 0.8) {
+    reason = "Peak energy + tightest beat density";
+  } else {
+    reason = "Highest sustained energy section";
+  }
+
+  return {
+    startMs: Math.round(bestStart),
+    endMs: Math.min(safeDuration, Math.round(bestStart + safeTarget)),
+    reason,
+  };
+}
+
+/**
  * Pure-code ~1s normalized (0..1) RMS loudness curve from mono PCM samples.
  */
 export function computeEnergyBuckets(

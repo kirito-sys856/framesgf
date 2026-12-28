@@ -3,6 +3,7 @@ import type { TimelineState } from "../schemas/timeline.ts";
 import type { VideoAnalysis } from "../schemas/videoAnalysis.ts";
 import type { EditingSkillCard, SwipeEntry } from "../schemas/growth.ts";
 import type { SavedDirectorPlan } from "../schemas/director.ts";
+import { sanitizeTimelineState } from "../schemas/validators.ts";
 import { createDefaultTimelineState } from "../core/patchEngine.ts";
 
 const STORAGE_KEY = "framevault.vault.v2";
@@ -90,10 +91,17 @@ export function loadTimelineState(): TimelineState {
     if (!parsed || !Array.isArray(parsed.tracks) || parsed.tracks.length === 0) {
       return createDefaultTimelineState(15_000);
     }
+    const audioOffsetMs =
+      typeof parsed.audioOffsetMs === "number" &&
+      Number.isFinite(parsed.audioOffsetMs) &&
+      parsed.audioOffsetMs >= 0
+        ? Math.round(parsed.audioOffsetMs)
+        : 0;
     return {
       id: typeof parsed.id === "string" ? parsed.id : "tl_main",
       revision: typeof parsed.revision === "number" ? parsed.revision : 0,
       durationMs: typeof parsed.durationMs === "number" && parsed.durationMs >= 2000 ? parsed.durationMs : 15_000,
+      audioOffsetMs,
       tracks: parsed.tracks,
     };
   } catch {
@@ -106,24 +114,7 @@ export function saveTimelineState(state: TimelineState): StorageWriteResult {
   try {
     // Strip ephemeral blob: previewUrl strings before persisting to localStorage
     // while keeping resolvedAsset metadata (title, provider, lockedFields) intact.
-    const sanitized: TimelineState = {
-      ...state,
-      tracks: state.tracks.map((track) => ({
-        ...track,
-        clips: track.clips.map((clip) => {
-          if (clip.resolvedAsset?.provider === "local" && clip.resolvedAsset.previewUrl.startsWith("blob:")) {
-            return {
-              ...clip,
-              resolvedAsset: {
-                ...clip.resolvedAsset,
-                previewUrl: "",
-              },
-            };
-          }
-          return clip;
-        }),
-      })),
-    };
+    const sanitized = sanitizeTimelineState(state);
     serialized = JSON.stringify(sanitized);
     window.localStorage.setItem(TIMELINE_KEY, serialized);
     return {

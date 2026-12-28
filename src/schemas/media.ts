@@ -17,6 +17,7 @@ export interface StockMediaAsset {
   authorName: string;
   sourceUrl: string;
   license?: string;
+  downloadLocation?: string;
 }
 
 export interface MediaStatusResponse {
@@ -31,6 +32,23 @@ export interface MediaSearchResponse {
   results: StockMediaAsset[];
   providersUsed: StockMediaProvider[];
   warnings?: string[];
+  cached?: boolean;
+}
+
+/** Append required Unsplash referral UTM parameters to Unsplash links. */
+export function appendUnsplashUtm(rawUrl: string): string {
+  if (!rawUrl) return "";
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.hostname.toLowerCase().endsWith("unsplash.com")) {
+      parsed.searchParams.set("utm_source", "FrameVault");
+      parsed.searchParams.set("utm_medium", "referral");
+      return parsed.toString();
+    }
+    return rawUrl;
+  } catch {
+    return rawUrl;
+  }
 }
 
 /** Encode a stock CDN URL through the allowlisted server proxy for CORS-safe Canvas export. */
@@ -60,6 +78,7 @@ export function stockMediaToClipParams(
     stockAuthorName: asset.authorName.slice(0, 60),
     stockSourceUrl: asset.sourceUrl,
     stockLicense: asset.license ? asset.license.slice(0, 40) : null,
+    stockDownloadLocation: asset.downloadLocation ? asset.downloadLocation.slice(0, 400) : null,
   };
 }
 
@@ -92,5 +111,7 @@ export function clipToStockMediaAsset(clip: TimelineClip | undefined): StockMedi
     authorName: typeof p.stockAuthorName === "string" ? p.stockAuthorName : provider,
     sourceUrl: typeof p.stockSourceUrl === "string" ? p.stockSourceUrl : "",
     license: typeof p.stockLicense === "string" ? p.stockLicense : undefined,
+    downloadLocation:
+      typeof p.stockDownloadLocation === "string" ? p.stockDownloadLocation : undefined,
   };
 }

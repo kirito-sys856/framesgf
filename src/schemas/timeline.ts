@@ -36,6 +36,7 @@ export interface TimelineState {
   id: string;
   revision: number; // Monotonically incremented on every applied patch
   durationMs: number;
+  audioOffsetMs?: number; // Start offset into attached session song (used for sliced Reel windows)
   tracks: TimelineTrack[];
 }
 

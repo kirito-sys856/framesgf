@@ -62,6 +62,15 @@ export interface VideoBlueprint {
   cutMomentsMs: number[];
 }
 
+export type TargetReelDuration = 15_000 | 30_000 | 45_000 | "full";
+
+export interface ReelWindowSelection {
+  startMs: number;
+  endMs: number;
+  targetDurationMs: number;
+  reason: string;
+}
+
 export interface SavedDirectorPlan {
   id: string;
   createdAt: string;
@@ -69,6 +78,12 @@ export interface SavedDirectorPlan {
   vibeOverride: VibeOverride;
   bundleId: string;
   bundleName: string;
+  targetAspectRatio?: "9:16" | "4:5" | "1:1" | "16:9";
+  targetDurationMs?: number;
+  windowStartMs?: number;
+  windowEndMs?: number;
+  audioOffsetMs?: number;
+  windowReason?: string;
   audioProfile: AudioSongProfile;
   blueprint: VideoBlueprint;
 }

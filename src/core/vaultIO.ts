@@ -1,8 +1,9 @@
 import type { PairedBundle, TemplateItem } from "../schemas/template";
+import type { TimelineClip, TimelineState } from "../schemas/timeline";
 import type { VideoAnalysis } from "../schemas/videoAnalysis";
 import type { EditingSkillCard, SwipeEntry } from "../schemas/growth";
 import type { SavedDirectorPlan } from "../schemas/director";
-import { validateVaultExportPayload } from "../schemas/validators";
+import { sanitizeTimelineState, validateVaultExportPayload } from "../schemas/validators";
 import type { VaultExportPayload } from "../schemas/validators";
 
 export function serializeVaultExport(
@@ -11,8 +12,10 @@ export function serializeVaultExport(
   analyses: VideoAnalysis[],
   editingSkills?: EditingSkillCard[],
   swipeEntries?: SwipeEntry[],
-  directorPlans?: SavedDirectorPlan[]
+  directorPlans?: SavedDirectorPlan[],
+  timeline?: TimelineState
 ): string {
+  const sanitizedTimeline = timeline ? sanitizeTimelineState(timeline) : undefined;
   const payload: VaultExportPayload = {
     format: "framevault-vault",
     schemaVersion: "2.0.0",
@@ -20,6 +23,7 @@ export function serializeVaultExport(
     templates,
     bundles,
     analyses,
+    ...(sanitizedTimeline ? { timeline: sanitizedTimeline } : {}),
     ...(editingSkills && editingSkills.length > 0 ? { editingSkills } : {}),
     ...(swipeEntries && swipeEntries.length > 0 ? { swipeEntries } : {}),
     ...(directorPlans && directorPlans.length > 0 ? { directorPlans } : {}),
@@ -39,6 +43,41 @@ export function parseVaultImport(
   return validateVaultExportPayload(parsed);
 }
 
+function mergeClipPreservingLocks(
+  incomingClip: TimelineClip,
+  existingClip: TimelineClip | undefined
+): TimelineClip {
+  if (!existingClip || existingClip.lockedFields.length === 0) {
+    return incomingClip;
+  }
+  const lockedSet = new Set(existingClip.lockedFields);
+  const nextParams = { ...incomingClip.params };
+  const nextFieldSource = { ...incomingClip.fieldSource };
+
+  for (const field of lockedSet) {
+    if (field in existingClip.params) {
+      nextParams[field] = existingClip.params[field];
+    }
+    if (existingClip.fieldSource[field]) {
+      nextFieldSource[field] = existingClip.fieldSource[field];
+    }
+  }
+
+  return {
+    ...incomingClip,
+    label: lockedSet.has("label") ? existingClip.label : incomingClip.label,
+    startMs: lockedSet.has("startMs") ? existingClip.startMs : incomingClip.startMs,
+    endMs: lockedSet.has("endMs") ? existingClip.endMs : incomingClip.endMs,
+    templateId: lockedSet.has("templateId") ? existingClip.templateId : incomingClip.templateId,
+    resolvedAsset: lockedSet.has("resolvedAsset")
+      ? existingClip.resolvedAsset
+      : incomingClip.resolvedAsset,
+    params: nextParams,
+    lockedFields: Array.from(new Set([...incomingClip.lockedFields, ...existingClip.lockedFields])),
+    fieldSource: nextFieldSource,
+  };
+}
+
 /**
  * Merges imported vault items without overwriting user-locked fields on matching IDs.
  */
@@ -49,11 +88,13 @@ export function mergeVaultData(
   incoming: VaultExportPayload,
   existingSkills: EditingSkillCard[] = [],
   existingSwipe: SwipeEntry[] = [],
-  existingPlans: SavedDirectorPlan[] = []
+  existingPlans: SavedDirectorPlan[] = [],
+  existingTimeline?: TimelineState
 ): {
   templates: TemplateItem[];
   bundles: PairedBundle[];
   analyses: VideoAnalysis[];
+  timeline?: TimelineState;
   editingSkills: EditingSkillCard[];
   swipeEntries: SwipeEntry[];
   directorPlans: SavedDirectorPlan[];
@@ -65,6 +106,7 @@ export function mergeVaultData(
   addedSkills: number;
   addedSwipe: number;
   addedPlans: number;
+  restoredTimeline: boolean;
 } {
   const tplMap = new Map(existingTemplates.map((t) => [t.id, t]));
   let addedTemplates = 0;
@@ -132,10 +174,32 @@ export function mergeVaultData(
     }
   }
 
+  let restoredTimeline = false;
+  let mergedTimeline = existingTimeline;
+  if (incoming.timeline) {
+    restoredTimeline = true;
+    const existingClipMap = new Map<string, TimelineClip>();
+    for (const track of existingTimeline?.tracks ?? []) {
+      for (const clip of track.clips) {
+        existingClipMap.set(clip.id, clip);
+      }
+    }
+    const sanitizedIncoming = sanitizeTimelineState(incoming.timeline);
+    mergedTimeline = {
+      ...sanitizedIncoming,
+      revision: Math.max(sanitizedIncoming.revision, existingTimeline?.revision ?? 0) + 1,
+      tracks: sanitizedIncoming.tracks.map((track) => ({
+        ...track,
+        clips: track.clips.map((clip) => mergeClipPreservingLocks(clip, existingClipMap.get(clip.id))),
+      })),
+    };
+  }
+
   return {
     templates: Array.from(tplMap.values()),
     bundles: Array.from(bundleMap.values()),
     analyses: Array.from(analysisMap.values()),
+    ...(mergedTimeline ? { timeline: mergedTimeline } : {}),
     editingSkills: Array.from(skillMap.values()),
     swipeEntries: Array.from(swipeMap.values()),
     directorPlans: Array.from(planMap.values()),
@@ -147,5 +211,6 @@ export function mergeVaultData(
     addedSkills,
     addedSwipe,
     addedPlans,
+    restoredTimeline,
   };
 }

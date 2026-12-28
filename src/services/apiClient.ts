@@ -286,6 +286,11 @@ export async function requestDirectorPlan(input: {
   lyrics?: string;
   creativeNote?: string;
   model?: AnalyzeModelOption;
+  windowStartMs?: number;
+  windowEndMs?: number;
+  targetDurationMs?: number;
+  cleanedTitle?: string;
+  aspectRatio?: "9:16" | "4:5" | "1:1" | "16:9";
 }): Promise<VideoBlueprint> {
   const res = await fetchWithTimeout(
     "/api/director/plan",
@@ -299,6 +304,11 @@ export async function requestDirectorPlan(input: {
         model: input.model,
         lyrics: input.lyrics?.slice(0, 8_000),
         creativeNote: input.creativeNote?.slice(0, 1_000),
+        windowStartMs: input.windowStartMs,
+        windowEndMs: input.windowEndMs,
+        targetDurationMs: input.targetDurationMs,
+        cleanedTitle: input.cleanedTitle,
+        aspectRatio: input.aspectRatio,
       }),
     },
     DIRECTOR_TIMEOUT_MS
@@ -361,7 +371,7 @@ export async function searchStockMedia(input: {
     q: input.q.trim(),
     type: input.type,
     orientation: input.orientation,
-    perPage: String(Math.max(1, Math.min(12, input.perPage ?? 8))),
+    perPage: String(Math.max(1, Math.min(15, input.perPage ?? 8))),
   });
 
   const res = await fetchWithTimeout(`/api/media/search?${params.toString()}`, { method: "GET" }, 14_000);
@@ -383,6 +393,23 @@ export async function searchStockMedia(input: {
     results: data.results,
     providersUsed: Array.isArray(data.providersUsed) ? data.providersUsed : [],
     warnings: Array.isArray(data.warnings) ? data.warnings : undefined,
+    cached: Boolean(data.cached),
   };
+}
+
+/**
+ * Best-effort Unsplash download_location ping triggered when an Unsplash photo is inserted/used.
+ */
+export async function triggerUnsplashDownload(downloadLocation?: string): Promise<void> {
+  if (!downloadLocation) return;
+  try {
+    await fetch("/api/media/unsplash/download", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ downloadLocation }),
+    });
+  } catch {
+    // Non-blocking compliance ping
+  }
 }
 

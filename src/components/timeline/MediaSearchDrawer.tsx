@@ -16,8 +16,18 @@ import type {
   StockMediaAsset,
   StockMediaOrientation,
 } from "../../schemas/media.ts";
-import { buildSegmentSearchQuery } from "../../core/mediaKeywords.ts";
-import { fetchMediaStatus, searchStockMedia } from "../../services/apiClient.ts";
+import { appendUnsplashUtm } from "../../schemas/media.ts";
+import {
+  buildMoodFallbackQuery,
+  buildSegmentSearchQuery,
+  distributeAssetsRoundRobin,
+  groupClipsByUniqueQuery,
+} from "../../core/mediaKeywords.ts";
+import {
+  fetchMediaStatus,
+  searchStockMedia,
+  triggerUnsplashDownload,
+} from "../../services/apiClient.ts";
 
 interface MediaSearchDrawerProps {
   timeline: TimelineState;
@@ -91,6 +101,14 @@ export function MediaSearchDrawer({
   const [autoFilling, setAutoFilling] = useState(false);
   const [autoFillStatus, setAutoFillStatus] = useState<string | null>(null);
   const cancelAutoFillRef = useRef(false);
+  const pingedDownloadIdsRef = useRef<Set<string>>(new Set());
+
+  const trackAssetUse = (asset: StockMediaAsset) => {
+    if (asset.provider !== "unsplash" || !asset.downloadLocation) return;
+    if (pingedDownloadIdsRef.current.has(asset.id)) return;
+    pingedDownloadIdsRef.current.add(asset.id);
+    void triggerUnsplashDownload(asset.downloadLocation);
+  };
 
   useEffect(() => {
     let alive = true;
@@ -167,36 +185,63 @@ export function MediaSearchDrawer({
     setAutoFilling(true);
     cancelAutoFillRef.current = false;
 
+    const grouped = groupClipsByUniqueQuery(blueprintVideoClips, moodTags, "night street lighting");
     const assignments: Array<{ clipId: string; asset: StockMediaAsset }> = [];
     const usedIds = new Set<string>();
     const skippedMessages: string[] = [];
 
     try {
-      for (let i = 0; i < blueprintVideoClips.length; i++) {
+      for (let g = 0; g < grouped.length; g++) {
         if (cancelAutoFillRef.current) break;
-        const clip = blueprintVideoClips[i];
-        const concept = String(clip.params.note ?? clip.label ?? "");
-        const clipQuery = buildSegmentSearchQuery(concept, moodTags, "cinematic light");
-        setAutoFillStatus(`Filling ${i + 1}/${blueprintVideoClips.length}: "${clipQuery}"…`);
+        const group = grouped[g];
+        setAutoFillStatus(
+          `Batch ${g + 1}/${grouped.length}: "${group.query}" (${group.clipIds.length} cut${group.clipIds.length === 1 ? "" : "s"})…`
+        );
 
+        let candidates: StockMediaAsset[] = [];
         try {
           const resp = await searchStockMedia({
-            q: clipQuery,
+            q: group.query,
             type: mediaType,
             orientation,
-            perPage: 6,
+            perPage: 15,
           });
-          const pick =
-            resp.results.find((item) => !usedIds.has(item.id)) ?? resp.results[0] ?? null;
-          if (pick) {
-            usedIds.add(pick.id);
-            assignments.push({ clipId: clip.id, asset: pick });
-          } else {
-            skippedMessages.push(`"${clip.label}" (no matches for "${clipQuery}")`);
+          candidates = resp.results;
+          if (resp.warnings?.length) {
+            setWarnings((prev) => Array.from(new Set([...prev, ...resp.warnings!])));
           }
-        } catch (err: unknown) {
-          const msg = err instanceof Error ? err.message : "lookup failed";
-          skippedMessages.push(`"${clip.label}" (${msg})`);
+        } catch {
+          candidates = [];
+        }
+
+        // Fall back to a broader moody atmospheric query so no cut becomes a blank dark screen
+        if (candidates.length === 0 && !cancelAutoFillRef.current) {
+          const fallbackQuery = buildMoodFallbackQuery(moodTags, g);
+          setAutoFillStatus(
+            `Fallback ${g + 1}/${grouped.length}: "${fallbackQuery}" (${group.clipIds.length} cut${group.clipIds.length === 1 ? "" : "s"})…`
+          );
+          try {
+            const fallbackResp = await searchStockMedia({
+              q: fallbackQuery,
+              type: mediaType,
+              orientation,
+              perPage: 15,
+            });
+            candidates = fallbackResp.results;
+          } catch (err: unknown) {
+            const msg = err instanceof Error ? err.message : "lookup failed";
+            skippedMessages.push(`"${group.query}" (${msg})`);
+          }
+        }
+
+        if (candidates.length > 0) {
+          const batchAssigned = distributeAssetsRoundRobin(group.clipIds, candidates, usedIds);
+          assignments.push(...batchAssigned);
+          for (const entry of batchAssigned) {
+            trackAssetUse(entry.asset);
+          }
+        } else {
+          skippedMessages.push(`${group.clipIds.length} cut(s) for "${group.query}"`);
         }
       }
 
@@ -205,11 +250,14 @@ export function MediaSearchDrawer({
       }
 
       if (skippedMessages.length > 0) {
-        setWarnings([
-          `Filled ${assignments.length}/${blueprintVideoClips.length} section(s). Skipped: ${skippedMessages.slice(0, 3).join("; ")}`,
+        setWarnings((prev) => [
+          ...prev,
+          `Filled ${assignments.length}/${blueprintVideoClips.length} cut(s) using ${grouped.length} batched search(es). Skipped: ${skippedMessages.slice(0, 3).join("; ")}`,
         ]);
       } else {
-        setAutoFillStatus(`Auto-filled ${assignments.length} section(s) on the Video track.`);
+        setAutoFillStatus(
+          `Auto-filled ${assignments.length} cut(s) using ${grouped.length} batched search${grouped.length === 1 ? "" : "es"}.`
+        );
       }
     } finally {
       setAutoFilling(false);
@@ -378,7 +426,9 @@ export function MediaSearchDrawer({
       {results.length > 0 && (
         <div className="grid max-h-[340px] gap-3 overflow-y-auto pr-1 sm:grid-cols-2 lg:grid-cols-4">
           {results.map((asset) => {
-            const safeSourceUrl = safeExternalUrl(asset.sourceUrl);
+            const safeSourceUrl = safeExternalUrl(
+              asset.provider === "unsplash" ? appendUnsplashUtm(asset.sourceUrl) : asset.sourceUrl
+            );
             return (
               <article
                 key={asset.id}
@@ -432,6 +482,7 @@ export function MediaSearchDrawer({
                     <button
                       type="button"
                       onClick={() => {
+                        trackAssetUse(asset);
                         if (targetVideoClip) {
                           onAttachClipMedia(targetVideoClip.id, asset);
                         } else {
@@ -444,7 +495,10 @@ export function MediaSearchDrawer({
                     </button>
                     <button
                       type="button"
-                      onClick={() => onSetBackgroundMedia(asset)}
+                      onClick={() => {
+                        trackAssetUse(asset);
+                        onSetBackgroundMedia(asset);
+                      }}
                       className="w-full rounded border border-[#2A3340] bg-[#12161B] px-2 py-1 text-[10px] font-medium text-[#CBD5E1] hover:border-[#4A5568] hover:text-[#EEF1F5]"
                     >
                       Set as Background

@@ -1,5 +1,7 @@
 import type { TimelineClip } from "../schemas/timeline.ts";
 import {
+  type ExportSfxCue,
+  type NormalizedSfxPlaybackParams,
   clampPan,
   computeFadeEnvelope,
   computePolyphonyGainScale,
@@ -40,11 +42,10 @@ class SfxAudioEngine {
     return window.AudioContext ?? win.webkitAudioContext ?? null;
   }
 
-  private ensureMasterBus(ctx: AudioContext): AudioNode {
-    if (this.masterGain && this.masterLimiter && this.masterGain.context === ctx) {
-      return this.masterGain;
-    }
-
+  private buildLimiterBus(
+    ctx: AudioContext,
+    destination: AudioNode
+  ): { gain: GainNode; limiter: DynamicsCompressorNode | null } {
     const gain = ctx.createGain();
     gain.gain.setValueAtTime(0.85, ctx.currentTime);
 
@@ -56,15 +57,23 @@ class SfxAudioEngine {
       limiter.attack.setValueAtTime(0.002, ctx.currentTime);
       limiter.release.setValueAtTime(0.12, ctx.currentTime);
       gain.connect(limiter);
-      limiter.connect(ctx.destination);
-      this.masterLimiter = limiter;
-    } else {
-      gain.connect(ctx.destination);
-      this.masterLimiter = null;
+      limiter.connect(destination);
+      return { gain, limiter };
     }
 
-    this.masterGain = gain;
-    return gain;
+    gain.connect(destination);
+    return { gain, limiter: null };
+  }
+
+  private ensureMasterBus(ctx: AudioContext): AudioNode {
+    if (this.masterGain && this.masterGain.context === ctx) {
+      return this.masterGain;
+    }
+
+    const bus = this.buildLimiterBus(ctx, ctx.destination);
+    this.masterGain = bus.gain;
+    this.masterLimiter = bus.limiter;
+    return bus.gain;
   }
 
   public async unlockAudioContext(): Promise<AudioContext | null> {
@@ -137,10 +146,7 @@ class SfxAudioEngine {
     this.activeLocalAudios.clear();
   }
 
-  private getNoiseBuffer(ctx: AudioContext): AudioBuffer {
-    if (this.noiseBuffer && this.noiseBuffer.sampleRate === ctx.sampleRate) {
-      return this.noiseBuffer;
-    }
+  private createNoiseBuffer(ctx: AudioContext): AudioBuffer {
     const length = Math.max(1, Math.floor(ctx.sampleRate * 2));
     const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
     const data = buffer.getChannelData(0);
@@ -151,6 +157,14 @@ class SfxAudioEngine {
       prev = prev * 0.15 + white * 0.85;
       data[i] = prev;
     }
+    return buffer;
+  }
+
+  private getNoiseBuffer(ctx: AudioContext): AudioBuffer {
+    if (this.noiseBuffer && this.noiseBuffer.sampleRate === ctx.sampleRate) {
+      return this.noiseBuffer;
+    }
+    const buffer = this.createNoiseBuffer(ctx);
     this.noiseBuffer = buffer;
     return buffer;
   }
@@ -264,36 +278,43 @@ class SfxAudioEngine {
     }
   }
 
-  private playSynth(
+  private scheduleSynthVoice(
     ctx: AudioContext,
-    params: ReturnType<typeof normalizeSfxParams>,
-    targetGain: number,
-    options?: PlaySfxOptions
-  ): void {
-    const now = ctx.currentTime;
+    destination: AudioNode,
+    noiseBuffer: AudioBuffer,
+    startTimeSec: number,
+    params: NormalizedSfxPlaybackParams,
+    targetGain: number
+  ): {
+    totalSec: number;
+    voiceGain: GainNode;
+    panner: StereoPannerNode | null;
+    stoppableNodes: AudioScheduledSourceNode[];
+    extraNodes: AudioNode[];
+    disconnectNodes: () => void;
+  } {
+    const startT = Math.max(ctx.currentTime, startTimeSec);
     const env = computeFadeEnvelope(params.durationMs, params.fadeInMs, params.fadeOutMs);
     const totalSec = env.durationSec;
 
     const voiceGain = ctx.createGain();
-    voiceGain.gain.setValueAtTime(0.0001, now);
-    const peakTime = Math.min(now + totalSec * 0.92, now + env.fadeInSec);
-    const releaseStart = Math.max(peakTime, now + totalSec - env.fadeOutSec);
+    voiceGain.gain.setValueAtTime(0.0001, startT);
+    const peakTime = Math.min(startT + totalSec * 0.92, startT + env.fadeInSec);
+    const releaseStart = Math.max(peakTime, startT + totalSec - env.fadeOutSec);
     voiceGain.gain.linearRampToValueAtTime(targetGain, peakTime);
     voiceGain.gain.setValueAtTime(targetGain, releaseStart);
-    voiceGain.gain.exponentialRampToValueAtTime(0.0001, now + totalSec);
+    voiceGain.gain.exponentialRampToValueAtTime(0.0001, startT + totalSec);
 
     let outputNode: AudioNode = voiceGain;
     let panner: StereoPannerNode | null = null;
     if (typeof ctx.createStereoPanner === "function") {
       panner = ctx.createStereoPanner();
-      panner.pan.setValueAtTime(clampPan(params.pan), now);
+      panner.pan.setValueAtTime(clampPan(params.pan), startT);
       voiceGain.connect(panner);
       outputNode = panner;
     }
 
-    // Route all synth voices through the shared master gain + soft limiter bus
-    const masterBus = this.ensureMasterBus(ctx);
-    outputNode.connect(masterBus);
+    outputNode.connect(destination);
 
     const stoppableNodes: Array<AudioScheduledSourceNode> = [];
     const extraNodes: AudioNode[] = [];
@@ -307,82 +328,82 @@ class SfxAudioEngine {
     switch (params.category) {
       case "whoosh": {
         const src = registerSource(ctx.createBufferSource());
-        src.buffer = this.getNoiseBuffer(ctx);
+        src.buffer = noiseBuffer;
         src.loop = true;
         const filter = ctx.createBiquadFilter();
         filter.type = "bandpass";
-        filter.Q.setValueAtTime(2.2, now);
-        filter.frequency.setValueAtTime(260, now);
-        filter.frequency.exponentialRampToValueAtTime(1200 + intensity * 1200, now + totalSec * 0.45);
-        filter.frequency.exponentialRampToValueAtTime(340, now + totalSec);
+        filter.Q.setValueAtTime(2.2, startT);
+        filter.frequency.setValueAtTime(260, startT);
+        filter.frequency.exponentialRampToValueAtTime(1200 + intensity * 1200, startT + totalSec * 0.45);
+        filter.frequency.exponentialRampToValueAtTime(340, startT + totalSec);
         src.connect(filter);
         filter.connect(voiceGain);
         extraNodes.push(filter);
-        src.start(now);
-        src.stop(now + totalSec + 0.02);
+        src.start(startT);
+        src.stop(startT + totalSec + 0.02);
         break;
       }
 
       case "riser": {
         const noise = registerSource(ctx.createBufferSource());
-        noise.buffer = this.getNoiseBuffer(ctx);
+        noise.buffer = noiseBuffer;
         noise.loop = true;
         const filter = ctx.createBiquadFilter();
         filter.type = "bandpass";
-        filter.Q.setValueAtTime(3.0, now);
-        filter.frequency.setValueAtTime(220, now);
-        filter.frequency.exponentialRampToValueAtTime(2200 + intensity * 1400, now + totalSec);
+        filter.Q.setValueAtTime(3.0, startT);
+        filter.frequency.setValueAtTime(220, startT);
+        filter.frequency.exponentialRampToValueAtTime(2200 + intensity * 1400, startT + totalSec);
         const noiseGain = ctx.createGain();
-        noiseGain.gain.setValueAtTime(0.65, now);
+        noiseGain.gain.setValueAtTime(0.65, startT);
         noise.connect(filter);
         filter.connect(noiseGain);
         noiseGain.connect(voiceGain);
         extraNodes.push(filter, noiseGain);
-        noise.start(now);
-        noise.stop(now + totalSec + 0.02);
+        noise.start(startT);
+        noise.stop(startT + totalSec + 0.02);
 
         const osc = registerSource(ctx.createOscillator());
         osc.type = "triangle";
-        osc.frequency.setValueAtTime(110, now);
-        osc.frequency.exponentialRampToValueAtTime(420 + intensity * 260, now + totalSec);
+        osc.frequency.setValueAtTime(110, startT);
+        osc.frequency.exponentialRampToValueAtTime(420 + intensity * 260, startT + totalSec);
         const oscGain = ctx.createGain();
-        oscGain.gain.setValueAtTime(0.28, now);
+        oscGain.gain.setValueAtTime(0.28, startT);
         osc.connect(oscGain);
         oscGain.connect(voiceGain);
         extraNodes.push(oscGain);
-        osc.start(now);
-        osc.stop(now + totalSec + 0.02);
+        osc.start(startT);
+        osc.stop(startT + totalSec + 0.02);
         break;
       }
 
       case "impact": {
         const sub = registerSource(ctx.createOscillator());
         sub.type = "sine";
-        sub.frequency.setValueAtTime(118 + intensity * 28, now);
-        sub.frequency.exponentialRampToValueAtTime(34, now + Math.min(totalSec, 0.42));
+        sub.frequency.setValueAtTime(118 + intensity * 28, startT);
+        sub.frequency.exponentialRampToValueAtTime(34, startT + Math.min(totalSec, 0.42));
         const subGain = ctx.createGain();
-        subGain.gain.setValueAtTime(1.0, now);
+        subGain.gain.setValueAtTime(1.0, startT);
         sub.connect(subGain);
         subGain.connect(voiceGain);
         extraNodes.push(subGain);
-        sub.start(now);
-        sub.stop(now + totalSec + 0.02);
+        sub.start(startT);
+        sub.stop(startT + totalSec + 0.02);
 
         const punch = registerSource(ctx.createBufferSource());
-        punch.buffer = this.getNoiseBuffer(ctx);
+        punch.buffer = noiseBuffer;
         const lp = ctx.createBiquadFilter();
         lp.type = "lowpass";
-        lp.frequency.setValueAtTime(900 + intensity * 700, now);
-        lp.frequency.exponentialRampToValueAtTime(140, now + Math.min(totalSec, 0.16));
+        lp.frequency.setValueAtTime(900 + intensity * 700, startT);
+        lp.frequency.exponentialRampToValueAtTime(140, startT + Math.min(totalSec, 0.16));
         const punchGain = ctx.createGain();
-        punchGain.gain.setValueAtTime(0.45, now);
-        punchGain.gain.exponentialRampToValueAtTime(0.001, now + Math.min(totalSec, 0.18));
+        punchGain.gain.setValueAtTime(0.45, startT);
+        punchGain.gain.exponentialRampToValueAtTime(0.001, startT + Math.min(totalSec, 0.18));
         punch.connect(lp);
         lp.connect(punchGain);
         punchGain.connect(voiceGain);
         extraNodes.push(lp, punchGain);
-        punch.start(now);
-        punch.stop(now + Math.min(totalSec, 0.2) + 0.02);
+        punch.start(startT);
+        punch.stop(startT + Math.min(totalSec, 0.2) + 0.02);
         break;
       }
 
@@ -396,15 +417,15 @@ class SfxAudioEngine {
         for (const p of partials) {
           const osc = registerSource(ctx.createOscillator());
           osc.type = "sine";
-          osc.frequency.setValueAtTime(baseFreq * p.ratio, now);
+          osc.frequency.setValueAtTime(baseFreq * p.ratio, startT);
           const g = ctx.createGain();
-          g.gain.setValueAtTime(p.amp, now);
-          g.gain.exponentialRampToValueAtTime(0.0001, now + Math.max(0.08, p.decay));
+          g.gain.setValueAtTime(p.amp, startT);
+          g.gain.exponentialRampToValueAtTime(0.0001, startT + Math.max(0.08, p.decay));
           osc.connect(g);
           g.connect(voiceGain);
           extraNodes.push(g);
-          osc.start(now);
-          osc.stop(now + totalSec + 0.02);
+          osc.start(startT);
+          osc.stop(startT + totalSec + 0.02);
         }
         break;
       }
@@ -412,32 +433,32 @@ class SfxAudioEngine {
       case "click": {
         const clickDur = Math.min(totalSec, 0.085);
         const burst = registerSource(ctx.createBufferSource());
-        burst.buffer = this.getNoiseBuffer(ctx);
+        burst.buffer = noiseBuffer;
         const hp = ctx.createBiquadFilter();
         hp.type = "highpass";
-        hp.frequency.setValueAtTime(2200, now);
+        hp.frequency.setValueAtTime(2200, startT);
         const bg = ctx.createGain();
-        bg.gain.setValueAtTime(0.7, now);
-        bg.gain.exponentialRampToValueAtTime(0.001, now + Math.min(clickDur, 0.04));
+        bg.gain.setValueAtTime(0.7, startT);
+        bg.gain.exponentialRampToValueAtTime(0.001, startT + Math.min(clickDur, 0.04));
         burst.connect(hp);
         hp.connect(bg);
         bg.connect(voiceGain);
         extraNodes.push(hp, bg);
-        burst.start(now);
-        burst.stop(now + clickDur + 0.01);
+        burst.start(startT);
+        burst.stop(startT + clickDur + 0.01);
 
         const tick = registerSource(ctx.createOscillator());
         tick.type = "sine";
-        tick.frequency.setValueAtTime(1950, now);
-        tick.frequency.exponentialRampToValueAtTime(820, now + Math.min(clickDur, 0.035));
+        tick.frequency.setValueAtTime(1950, startT);
+        tick.frequency.exponentialRampToValueAtTime(820, startT + Math.min(clickDur, 0.035));
         const tg = ctx.createGain();
-        tg.gain.setValueAtTime(0.55, now);
-        tg.gain.exponentialRampToValueAtTime(0.001, now + Math.min(clickDur, 0.045));
+        tg.gain.setValueAtTime(0.55, startT);
+        tg.gain.exponentialRampToValueAtTime(0.001, startT + Math.min(clickDur, 0.045));
         tick.connect(tg);
         tg.connect(voiceGain);
         extraNodes.push(tg);
-        tick.start(now);
-        tick.stop(now + clickDur + 0.01);
+        tick.start(startT);
+        tick.stop(startT + clickDur + 0.01);
         break;
       }
 
@@ -448,51 +469,46 @@ class SfxAudioEngine {
         const stepDur = Math.max(0.025, Math.min(totalSec / steps, 0.08));
         const freqs = [240, 760, 180, 1120];
         for (let i = 0; i < steps; i++) {
-          osc.frequency.setValueAtTime(freqs[i % freqs.length], now + i * stepDur);
+          osc.frequency.setValueAtTime(freqs[i % freqs.length], startT + i * stepDur);
         }
         const bp = ctx.createBiquadFilter();
         bp.type = "bandpass";
-        bp.frequency.setValueAtTime(1100, now);
-        bp.Q.setValueAtTime(1.8, now);
+        bp.frequency.setValueAtTime(1100, startT);
+        bp.Q.setValueAtTime(1.8, startT);
         const gg = ctx.createGain();
-        gg.gain.setValueAtTime(0.28, now);
+        gg.gain.setValueAtTime(0.28, startT);
         osc.connect(bp);
         bp.connect(gg);
         gg.connect(voiceGain);
         extraNodes.push(bp, gg);
-        osc.start(now);
-        osc.stop(now + totalSec + 0.02);
+        osc.start(startT);
+        osc.stop(startT + totalSec + 0.02);
         break;
       }
 
       case "foley":
       default: {
         const tex = registerSource(ctx.createBufferSource());
-        tex.buffer = this.getNoiseBuffer(ctx);
+        tex.buffer = noiseBuffer;
         tex.loop = true;
         const bp = ctx.createBiquadFilter();
         bp.type = "bandpass";
-        bp.Q.setValueAtTime(1.6, now);
-        bp.frequency.setValueAtTime(850 + intensity * 450, now);
-        bp.frequency.linearRampToValueAtTime(520, now + totalSec);
+        bp.Q.setValueAtTime(1.6, startT);
+        bp.frequency.setValueAtTime(850 + intensity * 450, startT);
+        bp.frequency.linearRampToValueAtTime(520, startT + totalSec);
         const fg = ctx.createGain();
-        fg.gain.setValueAtTime(0.7, now);
+        fg.gain.setValueAtTime(0.7, startT);
         tex.connect(bp);
         bp.connect(fg);
         fg.connect(voiceGain);
         extraNodes.push(bp, fg);
-        tex.start(now);
-        tex.stop(now + totalSec + 0.02);
+        tex.start(startT);
+        tex.stop(startT + totalSec + 0.02);
         break;
       }
     }
 
-    let cleaned = false;
-    let endTimerId: number | null = null;
-    let disconnectTimerId: number | null = null;
-
-    const disconnectAll = () => {
-      disconnectTimerId = null;
+    const disconnectNodes = () => {
       for (const node of stoppableNodes) {
         try {
           node.disconnect();
@@ -515,6 +531,36 @@ class SfxAudioEngine {
       }
     };
 
+    return {
+      totalSec,
+      voiceGain,
+      panner,
+      stoppableNodes,
+      extraNodes,
+      disconnectNodes,
+    };
+  }
+
+  private playSynth(
+    ctx: AudioContext,
+    params: NormalizedSfxPlaybackParams,
+    targetGain: number,
+    options?: PlaySfxOptions
+  ): void {
+    const masterBus = this.ensureMasterBus(ctx);
+    const voice = this.scheduleSynthVoice(
+      ctx,
+      masterBus,
+      this.getNoiseBuffer(ctx),
+      ctx.currentTime,
+      params,
+      targetGain
+    );
+
+    let cleaned = false;
+    let endTimerId: number | null = null;
+    let disconnectTimerId: number | null = null;
+
     const cleanup = () => {
       if (cleaned) return;
       cleaned = true;
@@ -527,18 +573,18 @@ class SfxAudioEngine {
       const t = ctx.currentTime;
       const isRunning = ctx.state === "running";
       try {
-        voiceGain.gain.cancelScheduledValues(t);
-        voiceGain.gain.setValueAtTime(Math.max(0.0001, voiceGain.gain.value), t);
+        voice.voiceGain.gain.cancelScheduledValues(t);
+        voice.voiceGain.gain.setValueAtTime(Math.max(0.0001, voice.voiceGain.gain.value), t);
         if (isRunning) {
-          voiceGain.gain.exponentialRampToValueAtTime(0.0001, t + 0.015);
+          voice.voiceGain.gain.exponentialRampToValueAtTime(0.0001, t + 0.015);
         } else {
-          voiceGain.gain.setValueAtTime(0.0001, t);
+          voice.voiceGain.gain.setValueAtTime(0.0001, t);
         }
       } catch {
         // Ignore ramp error on closing context
       }
 
-      for (const node of stoppableNodes) {
+      for (const node of voice.stoppableNodes) {
         try {
           node.stop(isRunning ? t + 0.02 : 0);
         } catch {
@@ -547,7 +593,7 @@ class SfxAudioEngine {
       }
 
       if (disconnectTimerId === null) {
-        disconnectTimerId = window.setTimeout(disconnectAll, isRunning ? 50 : 0);
+        disconnectTimerId = window.setTimeout(voice.disconnectNodes, isRunning ? 50 : 0);
       }
     };
 
@@ -555,7 +601,55 @@ class SfxAudioEngine {
     endTimerId = window.setTimeout(() => {
       cleanup();
       options?.onEnded?.();
-    }, Math.ceil((totalSec + 0.04) * 1000));
+    }, Math.ceil((voice.totalSec + 0.04) * 1000));
+  }
+
+  /**
+   * Schedules export-range procedural SFX cues onto an isolated AudioContext destination
+   * (with the exact same 0.85 gain + soft limiter chain as live playback) and returns
+   * a cleanup callback that stops and disconnects every scheduled node on finish/cancel.
+   */
+  public scheduleExportSfxToDestination(
+    ctx: AudioContext,
+    destination: AudioNode,
+    cues: ExportSfxCue[]
+  ): () => void {
+    if (cues.length === 0) return () => {};
+    const bus = this.buildLimiterBus(ctx, destination);
+    const noiseBuffer = this.createNoiseBuffer(ctx);
+    const baseTimeSec = ctx.currentTime + 0.012;
+    const scheduledVoices = cues.map((cue) =>
+      this.scheduleSynthVoice(
+        ctx,
+        bus.gain,
+        noiseBuffer,
+        baseTimeSec + cue.delaySec,
+        cue.params,
+        cue.linearGain
+      )
+    );
+
+    let cleaned = false;
+    return () => {
+      if (cleaned) return;
+      cleaned = true;
+      for (const voice of scheduledVoices) {
+        for (const node of voice.stoppableNodes) {
+          try {
+            node.stop(0);
+          } catch {
+            // Node may not have started or already stopped
+          }
+        }
+        voice.disconnectNodes();
+      }
+      try {
+        bus.gain.disconnect();
+        bus.limiter?.disconnect();
+      } catch {
+        // Safe no-op
+      }
+    };
   }
 }
 

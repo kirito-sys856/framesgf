@@ -1,5 +1,5 @@
 import type { CompatibilityBreakdown, PairedBundle, TemplateCategory, TemplateItem } from "../schemas/template";
-import { averageMoodVectors, deriveMoodTags, moodDistance } from "./mood";
+import { averageMoodVectors, deriveMoodTags, moodDistance } from "./mood.ts";
 
 function hexToRgb(hex: string): [number, number, number] | null {
   const clean = hex.replace("#", "").trim();

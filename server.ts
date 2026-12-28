@@ -8,7 +8,12 @@ import { handleAnalyzeVideo } from "./server/routes/analyze.ts";
 import { handleEditorPatch } from "./server/routes/editorChat.ts";
 import { handleGenerateReelPack, handleYtToSkill } from "./server/routes/growth.ts";
 import { handleDirectorPlan } from "./server/routes/director.ts";
-import { handleMediaProxy, handleMediaSearch, handleMediaStatus } from "./server/routes/media.ts";
+import {
+  handleMediaProxy,
+  handleMediaSearch,
+  handleMediaStatus,
+  handleUnsplashDownload,
+} from "./server/routes/media.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
@@ -56,6 +61,10 @@ async function startServer() {
 
   app.get("/api/media/proxy", (req, res) => {
     void handleMediaProxy(req, res);
+  });
+
+  app.post("/api/media/unsplash/download", (req, res) => {
+    void handleUnsplashDownload(req, res);
   });
 
   if (isProduction) {
