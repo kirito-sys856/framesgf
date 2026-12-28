@@ -442,6 +442,7 @@ function cloneState(state: TimelineState): TimelineState {
       ...t,
       clips: t.clips.map((c) => ({
         ...c,
+        ...(c.kineticMeta ? { kineticMeta: { ...c.kineticMeta } } : {}),
         lockedFields: [...c.lockedFields],
         fieldSource: { ...c.fieldSource },
         params: { ...c.params },
@@ -476,6 +477,20 @@ export function applyTimelinePatch(
     };
   }
 
+  if (patch.nextStateSnapshot) {
+    const nextSnapshot = cloneState(patch.nextStateSnapshot);
+    nextSnapshot.revision = state.revision + 1;
+    return {
+      ok: true,
+      nextState: nextSnapshot,
+      appliedPatch: {
+        ...patch,
+        previousStateSnapshot: cloneState(state),
+        nextStateSnapshot: cloneState(nextSnapshot),
+      },
+    };
+  }
+
   const next = cloneState(state);
   const previousClips: ClipSnapshot[] = [];
   const snapshotIds = new Set<string>();
@@ -490,6 +505,7 @@ export function applyTimelinePatch(
       index,
       clip: {
         ...clip,
+        ...(clip.kineticMeta ? { kineticMeta: { ...clip.kineticMeta } } : {}),
         lockedFields: [...clip.lockedFields],
         fieldSource: { ...clip.fieldSource },
         params: { ...clip.params },
@@ -688,6 +704,12 @@ export function undoTimelinePatch(
   state: TimelineState,
   appliedPatch: TimelinePatch
 ): TimelineState {
+  if (appliedPatch.previousStateSnapshot) {
+    const restoredFull = cloneState(appliedPatch.previousStateSnapshot);
+    restoredFull.revision = state.revision + 1;
+    return restoredFull;
+  }
+
   const next = cloneState(state);
 
   // Remove any clips created by add_clip, add_audio_cue, or split_clip
@@ -716,6 +738,7 @@ export function undoTimelinePatch(
     if (!track) continue;
     const restored: TimelineClip = {
       ...snap.clip,
+      ...(snap.clip.kineticMeta ? { kineticMeta: { ...snap.clip.kineticMeta } } : {}),
       lockedFields: [...snap.clip.lockedFields],
       fieldSource: { ...snap.clip.fieldSource },
       params: { ...snap.clip.params },

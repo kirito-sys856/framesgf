@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Download, AlertTriangle } from "lucide-react";
 import type { PairedBundle, TemplateItem } from "./schemas/template.ts";
-import type { SessionRawMediaItem, TimelinePatch, TimelineState } from "./schemas/timeline.ts";
+import type { SessionRawMediaItem, TimelinePatch, TimelineState, VisualMode } from "./schemas/timeline.ts";
 import type { ResolvedAudioAsset, VideoAnalysis } from "./schemas/videoAnalysis.ts";
 import type { EditingSkillCard, SwipeEntry } from "./schemas/growth.ts";
 import type { SavedDirectorPlan } from "./schemas/director.ts";
@@ -887,12 +887,29 @@ export default function App() {
     setRawMediaWarnings([]);
   }, []);
 
+  const handleSetVisualMode = useCallback((mode: VisualMode) => {
+    setTimeline((prev) =>
+      prev.visualMode === mode
+        ? prev
+        : {
+            ...prev,
+            revision: prev.revision + 1,
+            visualMode: mode,
+          }
+    );
+  }, []);
+
   const handleResetTimeline = useCallback(
-    (nextState: TimelineState, options?: { preserveSong?: boolean }) => {
+    (nextState: TimelineState, options?: { preserveSong?: boolean; pushUndo?: boolean }) => {
       sfxEngine.stopAll();
-      const urlsToRevoke = collectReferencedBlobUrls(timeline, undoStack, redoStack);
-      for (const url of urlsToRevoke) {
-        sfxEngine.revokeLocalUrl(url);
+      const hasExistingClips = timeline.tracks.some((t) => t.clips.length > 0);
+      const shouldPushUndo = Boolean(options?.pushUndo) || (Boolean(options?.preserveSong) && hasExistingClips);
+
+      if (!shouldPushUndo) {
+        const urlsToRevoke = collectReferencedBlobUrls(timeline, undoStack, redoStack);
+        for (const url of urlsToRevoke) {
+          sfxEngine.revokeLocalUrl(url);
+        }
       }
       if (!options?.preserveSong) {
         handleClearSong();
@@ -900,6 +917,32 @@ export default function App() {
         setBackdropMeta(null);
         setTimelineAspectRatio("9:16");
       }
+      if (shouldPushUndo) {
+        const snapshotPatch: TimelinePatch = {
+          patchId: `patch_snap_${Date.now()}`,
+          schemaVersion: "2.0.0",
+          baseRevision: timeline.revision,
+          source: "manual",
+          summary:
+            nextState.visualMode === "pure-kinetic"
+              ? "Build Pure Kinetic Motion-Graphics Timeline"
+              : "Load generated Timeline",
+          destructive: false,
+          requiresApproval: false,
+          approvalReasons: [],
+          affectedTrackIds: nextState.tracks.map((t) => t.id),
+          affectedClipIds: [],
+          operations: [],
+          previousStateSnapshot: timeline,
+          nextStateSnapshot: nextState,
+          createdAt: new Date().toISOString(),
+        };
+        setTimeline({ ...nextState, revision: timeline.revision + 1 });
+        setUndoStack((prev) => [...prev.slice(-29), snapshotPatch]);
+        setRedoStack([]);
+        return;
+      }
+
       setTimeline(nextState);
       setUndoStack([]);
       setRedoStack([]);
@@ -1063,6 +1106,7 @@ export default function App() {
             onUnlockClipField={handleUnlockClipField}
             onSetClipAudio={handleSetClipAudio}
             onToggleClipMute={handleToggleClipMute}
+            onSetVisualMode={handleSetVisualMode}
             onResetTimeline={handleResetTimeline}
           />
         )}

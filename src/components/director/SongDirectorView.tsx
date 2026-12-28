@@ -29,6 +29,7 @@ import {
   makeDirectorPlanId,
 } from "../../core/directorTools.ts";
 import { buildRawAutoEditTimeline } from "../../core/rawAutoEdit.ts";
+import { buildKineticTimeline } from "../../core/kineticEngine.ts";
 import type { PreviewBackdropMeta } from "../timeline/TimelinePreview.tsx";
 import { requestDirectorPlan } from "../../services/apiClient.ts";
 import type { AnalyzeModelOption } from "../../services/apiClient.ts";
@@ -41,7 +42,7 @@ import type {
 } from "../../schemas/director.ts";
 import type { AspectRatio } from "../../schemas/common.ts";
 import type { PairedBundle, TemplateItem } from "../../schemas/template.ts";
-import type { SessionRawMediaItem, TimelineState } from "../../schemas/timeline.ts";
+import type { SessionRawMediaItem, TimelineState, VisualMode } from "../../schemas/timeline.ts";
 
 interface SongDirectorViewProps {
   geminiConfigured: boolean;
@@ -61,7 +62,10 @@ interface SongDirectorViewProps {
   onDismissRawMediaWarnings?: () => void;
   onSavePlan: (plan: SavedDirectorPlan) => void;
   onDeletePlan: (id: string) => void;
-  onLoadTimelineState: (nextState: TimelineState, options?: { preserveSong?: boolean }) => void;
+  onLoadTimelineState: (
+    nextState: TimelineState,
+    options?: { preserveSong?: boolean; pushUndo?: boolean }
+  ) => void;
   onAttachSongFile: (file: File) => void;
   onSetBackdropMeta: (meta: PreviewBackdropMeta | null) => void;
   onSetAspectRatio?: (ratio: AspectRatio) => void;
@@ -157,7 +161,10 @@ export function SongDirectorView({
 
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState<string | null>(null);
-  const [confirmLoadOpen, setConfirmLoadOpen] = useState<false | "blueprint" | "raw">(false);
+  const [renderMode, setRenderMode] = useState<VisualMode>(
+    timeline.visualMode === "pure-kinetic" ? "pure-kinetic" : "broll-type"
+  );
+  const [confirmLoadOpen, setConfirmLoadOpen] = useState<false | "blueprint" | "raw" | "kinetic">(false);
   const [loadedNotice, setLoadedNotice] = useState<string | null>(null);
 
   const effectiveBundles = useMemo(() => mergeBundlesWithBuiltins(bundles), [bundles]);
@@ -391,7 +398,7 @@ export function SongDirectorView({
       windowEndMs: audioProfile ? windowEndMs : undefined,
     });
 
-    onLoadTimelineState(result.timeline, { preserveSong: true });
+    onLoadTimelineState(result.timeline, { preserveSong: true, pushUndo: true });
     onSetAspectRatio?.(targetAspectRatio);
     onSetBackdropMeta({
       paletteHex: result.styleDna.paletteHex,
@@ -413,6 +420,44 @@ export function SongDirectorView({
     );
   };
 
+  const commitKineticEdit = () => {
+    if (!lyrics.trim()) return;
+    const result = buildKineticTimeline({
+      existingTimeline: timeline,
+      audioProfile,
+      rawLyrics: lyrics,
+      userBundles: resolvedUserBundles,
+      userTemplates: resolvedUserTemplates,
+      vibeOverride,
+      targetDuration,
+      preferredBundleId: effectiveSelection?.bundle.id ?? null,
+      windowStartMs: audioProfile ? windowStartMs : undefined,
+      windowEndMs: audioProfile ? windowEndMs : undefined,
+    });
+    if (result.hits.length === 0) {
+      setPlanError("Paste at least one real lyric line (brackets like [Chorus] are stripped automatically).");
+      return;
+    }
+
+    setPlanError(null);
+    onLoadTimelineState(result.timeline, { preserveSong: true, pushUndo: true });
+    onSetAspectRatio?.(targetAspectRatio);
+    onSetBackdropMeta({
+      paletteHex: result.paletteHex,
+      moodTags: result.moodTags,
+      filterLabel: result.filterLabel,
+      beatMarkersMs: result.shiftedBeatsMs,
+      trackTitle: audioProfile ? cleanedTitle : result.bundle.name,
+    });
+    setConfirmLoadOpen(false);
+    const audioDesc = audioProfile
+      ? `synced to ${formatSongMs(result.windowStartMs)}–${formatSongMs(result.windowEndMs)}`
+      : "beat-paced rhythm";
+    setLoadedNotice(
+      `Built Pure Kinetic edit: ${result.hits.length} typographic hit${result.hits.length === 1 ? "" : "s"} (${formatSongMs(result.durationMs)}, ${audioDesc}) with "${result.bundle.name}" · 0 stock photos · 0 API calls.`
+    );
+  };
+
   const handleRequestLoadTimeline = () => {
     if (!activePlan) return;
     if (existingClipCount > 0) {
@@ -428,6 +473,15 @@ export function SongDirectorView({
       setConfirmLoadOpen("raw");
     } else {
       commitRawAutoEdit();
+    }
+  };
+
+  const handleRequestKineticEdit = () => {
+    if (!lyrics.trim()) return;
+    if (existingClipCount > 0) {
+      setConfirmLoadOpen("kinetic");
+    } else {
+      commitKineticEdit();
     }
   };
 
@@ -946,54 +1000,106 @@ export function SongDirectorView({
             </div>
           </section>
 
-          {/* 3. Optional Lyrics & Creative Note */}
+          {/* 3. Render Mode, Lyrics & Creative Note */}
           <section className="space-y-3 rounded-lg border border-[#242B35] bg-[#12161B] p-5">
-            <h2 className="text-sm font-semibold text-[#EEF1F5]">3. Optional Context</h2>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-[#EEF1F5]">3. Mode &amp; Lyrics</h2>
+              <div
+                role="radiogroup"
+                aria-label="Visual render mode"
+                className="inline-flex rounded-md border border-[#242B35] bg-[#0B0D10] p-0.5"
+              >
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={renderMode === "pure-kinetic"}
+                  onClick={() => setRenderMode("pure-kinetic")}
+                  className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                    renderMode === "pure-kinetic"
+                      ? "bg-[#1A150D] text-[#F5D28B] ring-1 ring-[#E5A93C]/60"
+                      : "text-[#9AA4B2] hover:text-[#EEF1F5]"
+                  }`}
+                >
+                  Pure Kinetic (Text Only)
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={renderMode === "broll-type"}
+                  onClick={() => setRenderMode("broll-type")}
+                  className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                    renderMode === "broll-type"
+                      ? "bg-[#1A150D] text-[#F5D28B] ring-1 ring-[#E5A93C]/60"
+                      : "text-[#9AA4B2] hover:text-[#EEF1F5]"
+                  }`}
+                >
+                  Editorial B-Roll
+                </button>
+              </div>
+            </div>
+
             <div>
               <div className="flex items-center justify-between text-xs text-[#9AA4B2]">
-                <label htmlFor="director-lyrics">Pasted Lyrics (optional)</label>
+                <label htmlFor="director-lyrics">
+                  {renderMode === "pure-kinetic"
+                    ? "Pasted Lyrics (required for Pure Kinetic)"
+                    : "Pasted Lyrics (optional)"}
+                </label>
                 <span className="font-mono text-[10px] text-[#6C7684] tabular-nums">
                   {lyrics.length}/8000
                 </span>
               </div>
               <textarea
                 id="director-lyrics"
-                rows={4}
+                rows={renderMode === "pure-kinetic" ? 5 : 4}
                 maxLength={8_000}
                 value={lyrics}
                 onChange={(e) => setLyrics(e.target.value)}
-                placeholder="Paste lyrics to align on-screen text cues with each section…"
+                placeholder={
+                  renderMode === "pure-kinetic"
+                    ? "Paste real song lyrics — lines split into 1–4 word beat-synced hits (0 stock photos)…"
+                    : "Paste lyrics to align on-screen text cues with each section…"
+                }
                 className="mt-1 w-full rounded-md border border-[#2A3340] bg-[#0B0D10] px-3 py-2 text-xs leading-relaxed text-[#EEF1F5] placeholder:text-[#6C7684] focus:border-[#E5A93C] focus:outline-none"
               />
+              {renderMode === "pure-kinetic" && (
+                <p className="mt-1 text-[11px] text-[#9AA4B2]">
+                  Each line splits into 1–4 word beat hits with 5 alternating editorial layouts + drop flashes · 0 stock photos · 0 API calls.
+                </p>
+              )}
             </div>
 
-            <div>
-              <div className="flex items-center justify-between text-xs text-[#9AA4B2]">
-                <label htmlFor="director-note">Creative Direction Note (optional)</label>
-                <span className="font-mono text-[10px] text-[#6C7684] tabular-nums">
-                  {creativeNote.length}/1000
-                </span>
-              </div>
-              <textarea
-                id="director-note"
-                rows={2}
-                maxLength={1_000}
-                value={creativeNote}
-                onChange={(e) => setCreativeNote(e.target.value)}
-                placeholder="e.g., Night city street footage, flash transitions on the drop…"
-                className="mt-1 w-full rounded-md border border-[#2A3340] bg-[#0B0D10] px-3 py-2 text-xs leading-relaxed text-[#EEF1F5] placeholder:text-[#6C7684] focus:border-[#E5A93C] focus:outline-none"
-              />
-            </div>
+            {renderMode === "broll-type" && (
+              <>
+                <div>
+                  <div className="flex items-center justify-between text-xs text-[#9AA4B2]">
+                    <label htmlFor="director-note">Creative Direction Note (optional)</label>
+                    <span className="font-mono text-[10px] text-[#6C7684] tabular-nums">
+                      {creativeNote.length}/1000
+                    </span>
+                  </div>
+                  <textarea
+                    id="director-note"
+                    rows={2}
+                    maxLength={1_000}
+                    value={creativeNote}
+                    onChange={(e) => setCreativeNote(e.target.value)}
+                    placeholder="e.g., Night city street footage, flash transitions on the drop…"
+                    className="mt-1 w-full rounded-md border border-[#2A3340] bg-[#0B0D10] px-3 py-2 text-xs leading-relaxed text-[#EEF1F5] placeholder:text-[#6C7684] focus:border-[#E5A93C] focus:outline-none"
+                  />
+                </div>
 
-            <label className="flex cursor-pointer items-center gap-2 text-xs text-[#CBD5E1]">
-              <input
-                type="checkbox"
-                checked={includeOpeningTitle}
-                onChange={(e) => setIncludeOpeningTitle(e.target.checked)}
-                className="h-3.5 w-3.5 rounded border-[#2A3340] bg-[#0B0D10] accent-[#E5A93C]"
-              />
-              <span>Include opening title on Raw Auto-Edit</span>
-            </label>
+                <label className="flex cursor-pointer items-center gap-2 text-xs text-[#CBD5E1]">
+                  <input
+                    type="checkbox"
+                    checked={includeOpeningTitle}
+                    onChange={(e) => setIncludeOpeningTitle(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-[#2A3340] bg-[#0B0D10] accent-[#E5A93C]"
+                  />
+                  <span>Include opening title on Raw Auto-Edit</span>
+                </label>
+              </>
+            )}
 
             {planError && (
               <div
@@ -1017,15 +1123,27 @@ export function SongDirectorView({
             )}
 
             <div className="space-y-2.5 pt-1">
-              <button
-                type="button"
-                disabled={!canAutoEditRaw || probingRawMedia}
-                onClick={handleRequestRawAutoEdit}
-                className="inline-flex w-full items-center justify-center gap-2 rounded-md bg-[#E5A93C] px-4 py-2.5 text-xs font-semibold text-[#0B0D10] hover:bg-[#F0B84E] disabled:cursor-not-allowed disabled:bg-[#2A3340] disabled:text-[#6C7684]"
-              >
-                <Wand2 className="h-3.5 w-3.5" aria-hidden="true" />
-                Auto-Edit from Raw Files (0 API calls)
-              </button>
+              {renderMode === "pure-kinetic" ? (
+                <button
+                  type="button"
+                  disabled={!lyrics.trim()}
+                  onClick={handleRequestKineticEdit}
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-md bg-[#E5A93C] px-4 py-2.5 text-xs font-semibold text-[#0B0D10] hover:bg-[#F0B84E] disabled:cursor-not-allowed disabled:bg-[#2A3340] disabled:text-[#6C7684]"
+                >
+                  <Wand2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  Build Kinetic Edit (0 API calls)
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={!canAutoEditRaw || probingRawMedia}
+                  onClick={handleRequestRawAutoEdit}
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-md bg-[#E5A93C] px-4 py-2.5 text-xs font-semibold text-[#0B0D10] hover:bg-[#F0B84E] disabled:cursor-not-allowed disabled:bg-[#2A3340] disabled:text-[#6C7684]"
+                >
+                  <Wand2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  Auto-Edit from Raw Files (0 API calls)
+                </button>
+              )}
 
               <div
                 role="radiogroup"
@@ -1146,7 +1264,9 @@ export function SongDirectorView({
                   <button
                     type="button"
                     onClick={() => {
-                      if (confirmLoadOpen === "raw") {
+                      if (confirmLoadOpen === "kinetic") {
+                        commitKineticEdit();
+                      } else if (confirmLoadOpen === "raw") {
                         commitRawAutoEdit();
                       } else {
                         commitLoadToTimeline();

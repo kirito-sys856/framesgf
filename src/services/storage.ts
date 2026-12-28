@@ -97,11 +97,16 @@ export function loadTimelineState(): TimelineState {
       parsed.audioOffsetMs >= 0
         ? Math.round(parsed.audioOffsetMs)
         : 0;
+    const visualMode =
+      parsed.visualMode === "pure-kinetic" || parsed.visualMode === "broll-type"
+        ? parsed.visualMode
+        : undefined;
     return {
       id: typeof parsed.id === "string" ? parsed.id : "tl_main",
       revision: typeof parsed.revision === "number" ? parsed.revision : 0,
       durationMs: typeof parsed.durationMs === "number" && parsed.durationMs >= 2000 ? parsed.durationMs : 15_000,
       audioOffsetMs,
+      ...(visualMode ? { visualMode } : {}),
       tracks: parsed.tracks,
     };
   } catch {

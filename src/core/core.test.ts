@@ -65,6 +65,7 @@ import {
   mimeToExtension,
   parseExportClockInput,
   resolveCuratedFontMeta,
+  resolvePureKineticPolarityColors,
   sanitizeExportFileName,
   wrapTextLines,
   wrapTextToFit,
@@ -93,6 +94,15 @@ import {
   mergeTemplatesWithBuiltins,
 } from "./builtinBundles";
 import { buildRawAutoEditTimeline } from "./rawAutoEdit";
+import {
+  DROP_FLASH_COOLDOWN_MS,
+  KINETIC_COMPOSITIONS,
+  buildKineticTimeline,
+  cleanKineticLyricsLines,
+  computeDropFlashPolarity,
+  formatKineticIndexStamp,
+  splitLyricsToBeatHits,
+} from "./kineticEngine";
 import type { TimelinePatch, TimelineState } from "../schemas/timeline";
 import type { GeminiVideoAnalysisPayload, VideoLocalStats } from "../schemas/videoAnalysis";
 
@@ -1867,4 +1877,267 @@ test("buildRawAutoEditTimeline no-song raw-only mode builds rhythmic cuts in 120
   assert.equal(titleTextClips.length, 1);
   assert.equal(titleTextClips[0].params.sampleText, "AFTER HOURS");
 });
+
+test("Pure Kinetic cleanKineticLyricsLines & splitLyricsToBeatHits keep real words intact, strip tags, and rotate 5 compositions without repeats", () => {
+  // Tag-only or empty input -> [] with zero invented section words
+  assert.deepEqual(cleanKineticLyricsLines(""), []);
+  assert.deepEqual(cleanKineticLyricsLines("[Intro]\n[Chorus]\n(x2)\n(repeat)"), []);
+  assert.deepEqual(splitLyricsToBeatHits("[Verse 1]\n[Drop]", [0, 1000, 2000], 10_000), []);
+
+  const rawLyrics = [
+    "[Verse 1]",
+    "Reflections shatter across the midnight boulevard",
+    "Only friends pretend everything stays simple (x2)",
+    "[Chorus]",
+    "Run through neon rain until dawn breaks",
+    "Hold steady when the bass drops low",
+    "Never look back on the glowing highway",
+  ].join("\n");
+
+  const cleaned = cleanKineticLyricsLines(rawLyrics);
+  assert.equal(cleaned.length, 5);
+  for (const line of cleaned) {
+    assert.ok(!/\[|\]|\(x2\)/i.test(line));
+  }
+
+  const beats = Array.from({ length: 28 }, (_, i) => i * 750);
+  const hits = splitLyricsToBeatHits(rawLyrics, beats, 24_000, {
+    dropRangesMs: [{ startMs: 10_000, endMs: 22_000 }],
+  });
+
+  assert.ok(hits.length >= 10, `Expected >= 10 kinetic hits, got ${hits.length}`);
+
+  // All real words preserved in exact order with zero mid-word splitting and 1..4 words per hit
+  const expectedWords = cleaned.join(" ").split(/\s+/).filter(Boolean);
+  const hitWords = hits.flatMap((h) => h.text.split(/\s+/).filter(Boolean));
+  assert.deepEqual(hitWords, expectedWords);
+
+  const seenCompositions = new Set<string>();
+  const flashTimes: number[] = [];
+
+  for (let i = 0; i < hits.length; i++) {
+    const wordCount = hits[i].text.split(/\s+/).filter(Boolean).length;
+    assert.ok(wordCount >= 1 && wordCount <= 4, `Hit "${hits[i].text}" has ${wordCount} words`);
+    assert.ok(hits[i].startMs < hits[i].endMs);
+    seenCompositions.add(hits[i].composition);
+    if (i > 0) {
+      assert.notEqual(
+        hits[i].composition,
+        hits[i - 1].composition,
+        `Consecutive hits ${i - 1} and ${i} repeated composition ${hits[i].composition}`
+      );
+    }
+    if (hits[i].isDropFlash) {
+      flashTimes.push(hits[i].startMs);
+    }
+  }
+
+  assert.equal(seenCompositions.size, KINETIC_COMPOSITIONS.length, "Expected all 5 compositions to appear");
+  assert.ok(flashTimes.length >= 1, "Expected at least one drop flash hit");
+  for (let i = 1; i < flashTimes.length; i++) {
+    assert.ok(
+      flashTimes[i] - flashTimes[i - 1] >= DROP_FLASH_COOLDOWN_MS,
+      `Drop flash cooldown violated: ${flashTimes[i - 1]} -> ${flashTimes[i]}`
+    );
+  }
+});
+
+test("Pure Kinetic computeDropFlashPolarity, resolvePureKineticPolarityColors, and left-aligned layoutStyledWords behave deterministically", () => {
+  const clips: TimelineState["tracks"][number]["clips"] = [
+    {
+      id: "k1",
+      trackId: "trk_text",
+      label: "One",
+      startMs: 1_000,
+      endMs: 2_200,
+      lockedFields: [],
+      fieldSource: {},
+      kineticMeta: { composition: "hero-center", index: 0, total: 3, isDropFlash: true, accentWordIndex: 0 },
+      params: {},
+    },
+    {
+      id: "k2_too_soon",
+      trackId: "trk_text",
+      label: "Two",
+      startMs: 2_200,
+      endMs: 3_400,
+      lockedFields: [],
+      fieldSource: {},
+      kineticMeta: { composition: "left-rule", index: 1, total: 3, isDropFlash: true, accentWordIndex: 0 },
+      params: {},
+    },
+    {
+      id: "k3_after_cooldown",
+      trackId: "trk_text",
+      label: "Three",
+      startMs: 3_400,
+      endMs: 4_800,
+      lockedFields: [],
+      fieldSource: {},
+      kineticMeta: { composition: "split-wipe", index: 2, total: 3, isDropFlash: true, accentWordIndex: 0 },
+      params: {},
+    },
+  ];
+
+  // Peak inversion at flash start, decaying over 150ms
+  const peak = computeDropFlashPolarity(clips, 1_000);
+  const mid = computeDropFlashPolarity(clips, 1_075);
+  const decayed = computeDropFlashPolarity(clips, 1_160);
+  assert.equal(peak.inverted, true);
+  assert.equal(peak.flashStrength, 1);
+  assert.ok(mid.inverted && mid.flashStrength > 0.2 && mid.flashStrength < 0.7);
+  assert.equal(decayed.inverted, false);
+  assert.equal(decayed.flashStrength, 0);
+
+  // Cooldown suppresses k2 (<2000ms after k1) and allows k3 (>=2000ms after k1)
+  assert.equal(computeDropFlashPolarity(clips, 2_210).inverted, false);
+  assert.equal(computeDropFlashPolarity(clips, 3_410).inverted, true);
+
+  const normalColors = resolvePureKineticPolarityColors({
+    baseFillHex: "#F4EFE6",
+    baseAccentHex: "#E5A93C",
+    ambientColors: ["#1E2D3D", "#334155", "#E5A93C"],
+    flashStrength: 0,
+  });
+  const flashColors = resolvePureKineticPolarityColors({
+    baseFillHex: "#F4EFE6",
+    baseAccentHex: "#E5A93C",
+    ambientColors: ["#1E2D3D", "#334155", "#E5A93C"],
+    flashStrength: 1,
+  });
+  assert.equal(normalColors.inverted, false);
+  assert.equal(flashColors.inverted, true);
+  assert.notEqual(normalColors.bgHex, flashColors.bgHex);
+  assert.notEqual(normalColors.fgHex, flashColors.fgHex);
+  assert.equal(formatKineticIndexStamp(0, 8), "01 / 08");
+
+  // Left-aligned word layout begins cleanly at x = 0 with safe inter-word gaps
+  const leftLayout = layoutStyledWords({
+    words: [
+      { text: "Left", fontSpec: '700 48px "Plus Jakarta Sans"', isItalic: false },
+      { text: "rule", fontSpec: 'italic 400 48px "Instrument Serif"', isItalic: true },
+    ],
+    fontSizePx: 48,
+    align: "left",
+    measureWord: (w) => w.length * 24,
+    measureSpace: () => 10,
+  });
+  assert.equal(leftLayout.words[0].x, 0);
+  assert.ok(leftLayout.words[1].x >= leftLayout.words[0].widthPx + 48 * 0.28 - 0.001);
+});
+
+test("buildKineticTimeline works with empty Vault, respects locked tracks, and supports snapshot Undo/Redo & Vault round-trip", () => {
+  const existing = createDefaultTimelineState(15_000);
+  // Populate video track to verify kinetic build clears unlocked video clips, while respecting locked tracks
+  existing.tracks = existing.tracks.map((tr) => {
+    if (tr.id === "trk_video") {
+      return {
+        ...tr,
+        clips: [
+          {
+            id: "old_vid_1",
+            trackId: "trk_video",
+            label: "Old Clip",
+            startMs: 0,
+            endMs: 5_000,
+            lockedFields: [],
+            fieldSource: {},
+            params: {},
+          },
+        ],
+      };
+    }
+    if (tr.id === "trk_fx") {
+      return {
+        ...tr,
+        locked: true,
+        clips: [
+          {
+            id: "locked_fx",
+            trackId: "trk_fx",
+            label: "Locked Grade",
+            startMs: 0,
+            endMs: 15_000,
+            lockedFields: [],
+            fieldSource: {},
+            params: { brightness: 1.05 },
+          },
+        ],
+      };
+    }
+    return tr;
+  });
+
+  const songProfile = {
+    fileName: "Neon_Pulse.mp3",
+    durationMs: 36_000,
+    estimatedBpm: 124,
+    bpmConfidence: 0.9,
+    beatMarkersMs: Array.from({ length: 72 }, (_, i) => i * 500),
+    energyBuckets: new Array(36).fill(0.4).map((_, i) => (i >= 12 && i <= 28 ? 0.9 : 0.35)),
+    sections: [
+      { id: "s1", role: "intro" as const, startMs: 0, endMs: 12_000, avgEnergy: 0.35 },
+      { id: "s2", role: "drop" as const, startMs: 12_000, endMs: 28_000, avgEnergy: 0.9 },
+      { id: "s3", role: "outro" as const, startMs: 28_000, endMs: 36_000, avgEnergy: 0.35 },
+    ],
+  };
+
+  const res = buildKineticTimeline({
+    existingTimeline: existing,
+    audioProfile: songProfile,
+    rawLyrics: "City lights flicker fast\nThrough the dark glass\nFeel the bass collide",
+    userBundles: [],
+    userTemplates: [],
+    windowStartMs: 12_000,
+    windowEndMs: 27_000,
+  });
+
+  assert.equal(res.timeline.visualMode, "pure-kinetic");
+  assert.equal(res.timeline.audioOffsetMs, 12_000);
+  assert.equal(res.timeline.durationMs, 15_000);
+  assert.equal(res.timeline.tracks.find((t) => t.id === "trk_video")?.clips.length, 0);
+  assert.equal(res.timeline.tracks.find((t) => t.id === "trk_fx")?.clips[0]?.id, "locked_fx");
+  const textClips = res.timeline.tracks.find((t) => t.id === "trk_text")?.clips ?? [];
+  assert.ok(textClips.length >= 3);
+  assert.ok(textClips.every((c) => Boolean(c.kineticMeta?.composition)));
+
+  // Vault JSON round-trip preserves visualMode: "pure-kinetic"
+  const exported = serializeVaultExport([], [], [], [], [], [], res.timeline);
+  const parsed = parseVaultImport(exported);
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    assert.equal(parsed.payload.timeline?.visualMode, "pure-kinetic");
+  }
+
+  // Snapshot Undo & Redo restores previous B-roll timeline cleanly and redoes back to pure-kinetic
+  const snapPatch: TimelinePatch = {
+    patchId: "patch_snap_kinetic",
+    schemaVersion: "2.0.0",
+    baseRevision: res.timeline.revision,
+    source: "manual",
+    summary: "Build Pure Kinetic",
+    destructive: false,
+    requiresApproval: false,
+    approvalReasons: [],
+    affectedTrackIds: ["trk_text", "trk_video"],
+    affectedClipIds: [],
+    operations: [],
+    previousStateSnapshot: existing,
+    nextStateSnapshot: res.timeline,
+    createdAt: new Date().toISOString(),
+  };
+  const undone = undoTimelinePatch(res.timeline, snapPatch);
+  assert.equal(undone.tracks.find((t) => t.id === "trk_video")?.clips[0]?.id, "old_vid_1");
+  const redone = applyTimelinePatch(
+    undone,
+    { ...snapPatch, baseRevision: undone.revision },
+    { approvalGranted: true, allowLockedOverride: true }
+  );
+  assert.equal(redone.ok, true);
+  if (redone.ok) {
+    assert.equal(redone.nextState.visualMode, "pure-kinetic");
+    assert.equal(redone.nextState.tracks.find((t) => t.id === "trk_video")?.clips.length, 0);
+  }
+});
+
 

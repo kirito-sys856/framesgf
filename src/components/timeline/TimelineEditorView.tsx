@@ -25,6 +25,7 @@ import type {
   TimelineClip,
   TimelinePatch,
   TimelineState,
+  VisualMode,
 } from "../../schemas/timeline.ts";
 import {
   bundleToTimelinePatch,
@@ -79,6 +80,7 @@ interface TimelineEditorViewProps {
   onUnlockClipField: (clipId: string, field: string) => void;
   onSetClipAudio: (clipId: string, asset: ResolvedAudioAsset | null) => void;
   onToggleClipMute: (clipId: string) => void;
+  onSetVisualMode?: (mode: VisualMode) => void;
   onResetTimeline: (nextState: TimelineState) => void;
 }
 
@@ -129,8 +131,10 @@ export function TimelineEditorView({
   onUnlockClipField,
   onSetClipAudio,
   onToggleClipMute,
+  onSetVisualMode,
   onResetTimeline,
 }: TimelineEditorViewProps) {
+  const activeVisualMode: VisualMode = timeline.visualMode ?? "broll-type";
   const [playheadMs, setPlayheadMs] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [aspectRatio, setAspectRatio] = useState<AspectRatio>(defaultAspectRatio);
@@ -493,6 +497,39 @@ export function TimelineEditorView({
             </select>
           )}
 
+          <div
+            role="radiogroup"
+            aria-label="Timeline visual mode"
+            className="inline-flex rounded-md border border-[#2A3340] bg-[#12161B] p-0.5"
+          >
+            <button
+              type="button"
+              role="radio"
+              aria-checked={activeVisualMode === "pure-kinetic"}
+              onClick={() => onSetVisualMode?.("pure-kinetic")}
+              className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                activeVisualMode === "pure-kinetic"
+                  ? "bg-[#2D2414] text-[#FDE68A]"
+                  : "text-[#9AA4B2] hover:text-[#EEF1F5]"
+              }`}
+            >
+              Pure Kinetic
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={activeVisualMode === "broll-type"}
+              onClick={() => onSetVisualMode?.("broll-type")}
+              className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                activeVisualMode === "broll-type"
+                  ? "bg-[#2D2414] text-[#FDE68A]"
+                  : "text-[#9AA4B2] hover:text-[#EEF1F5]"
+              }`}
+            >
+              B-Roll + Type
+            </button>
+          </div>
+
           <select
             value={aspectRatio}
             aria-label="Preview aspect ratio"
@@ -643,6 +680,8 @@ export function TimelineEditorView({
         <ExportVideoDrawer
           timeline={timeline}
           templates={templates}
+          visualMode={activeVisualMode}
+          onChangeVisualMode={onSetVisualMode}
           sessionSong={sessionSong}
           songMuted={songMuted}
           backdropMeta={backdropMeta}
@@ -672,6 +711,7 @@ export function TimelineEditorView({
             playheadMs={playheadMs}
             aspectRatio={aspectRatio}
             templates={templates}
+            visualMode={activeVisualMode}
             playing={playing}
             backdropMeta={backdropMeta}
             bgMedia={bgMedia}

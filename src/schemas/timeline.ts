@@ -20,6 +20,23 @@ export interface SessionRawMediaItem {
   height: number;
 }
 
+export type VisualMode = "pure-kinetic" | "broll-type";
+
+export type KineticComposition =
+  | "hero-center"
+  | "left-rule"
+  | "ghost-depth"
+  | "split-wipe"
+  | "corner-stack";
+
+export interface KineticClipMeta {
+  composition: KineticComposition;
+  index: number;
+  total: number;
+  isDropFlash: boolean;
+  accentWordIndex: number;
+}
+
 export interface TimelineClip {
   id: string;
   trackId: string;
@@ -29,6 +46,7 @@ export interface TimelineClip {
   sourceStartMs?: number;
   rawAssetId?: string;
   templateId?: string;
+  kineticMeta?: KineticClipMeta;
   lockedFields: string[];
   fieldSource: Record<string, FieldSource>;
   params: Record<string, string | number | boolean | null>;
@@ -49,6 +67,7 @@ export interface TimelineState {
   revision: number; // Monotonically incremented on every applied patch
   durationMs: number;
   audioOffsetMs?: number; // Start offset into attached session song (used for sliced Reel windows)
+  visualMode?: VisualMode; // Optional render mode ("pure-kinetic" | "broll-type", defaults to "broll-type")
   tracks: TimelineTrack[];
 }
 
@@ -116,6 +135,8 @@ export interface TimelinePatch {
   // Pre-image snapshots captured deterministically by patchEngine.ts on apply for reliable undo
   previousClips?: ClipSnapshot[];
   previousDurationMs?: number;
+  previousStateSnapshot?: TimelineState;
+  nextStateSnapshot?: TimelineState;
   createdAt: string;
 }
 

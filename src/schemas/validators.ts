@@ -90,6 +90,11 @@ export function sanitizeTimelineState(timeline: TimelineState): TimelineState {
       ? Math.round(timeline.durationMs)
       : 15_000;
 
+  const safeVisualMode =
+    timeline.visualMode === "pure-kinetic" || timeline.visualMode === "broll-type"
+      ? timeline.visualMode
+      : undefined;
+
   return {
     id: typeof timeline.id === "string" && timeline.id.length > 0 ? timeline.id : "tl_main",
     revision:
@@ -98,6 +103,7 @@ export function sanitizeTimelineState(timeline: TimelineState): TimelineState {
         : 0,
     durationMs: safeDuration,
     audioOffsetMs: safeOffset,
+    ...(safeVisualMode ? { visualMode: safeVisualMode } : {}),
     tracks: timeline.tracks.map((track) => ({
       ...track,
       locked: Boolean(track.locked),

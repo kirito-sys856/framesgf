@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, Download, Film, VolumeX, X } from "lucide-react";
 import type { TemplateItem } from "../../schemas/template.ts";
-import type { SessionRawMediaItem, TimelineState } from "../../schemas/timeline.ts";
+import type { SessionRawMediaItem, TimelineState, VisualMode } from "../../schemas/timeline.ts";
 import type { PreviewBackdropMeta, SessionBgMedia } from "./TimelinePreview.tsx";
 import type { SessionSongAsset } from "./TimelineEditorView.tsx";
 import {
@@ -18,6 +18,8 @@ import type { ExportAspectRatio, ExportProgress, ExportResult } from "../../core
 interface ExportVideoDrawerProps {
   timeline: TimelineState;
   templates: TemplateItem[];
+  visualMode?: VisualMode;
+  onChangeVisualMode?: (mode: VisualMode) => void;
   sessionSong?: SessionSongAsset | null;
   songMuted?: boolean;
   backdropMeta?: PreviewBackdropMeta | null;
@@ -41,6 +43,8 @@ function triggerBrowserDownload(url: string, fileName: string): void {
 export function ExportVideoDrawer({
   timeline,
   templates,
+  visualMode,
+  onChangeVisualMode,
   sessionSong = null,
   songMuted = false,
   backdropMeta = null,
@@ -53,6 +57,9 @@ export function ExportVideoDrawer({
   const detectedFormat = useMemo(() => detectSupportedExportFormat(), []);
 
   const [aspectRatio, setAspectRatio] = useState<ExportAspectRatio>(defaultAspectRatio);
+  const [localVisualMode, setLocalVisualMode] = useState<VisualMode>(
+    visualMode ?? timeline.visualMode ?? "broll-type"
+  );
   const [rangeMode, setRangeMode] = useState<"full" | "custom">("full");
   const [showTitleHud, setShowTitleHud] = useState(false);
   const [customStartText, setCustomStartText] = useState("0:00");
@@ -63,6 +70,12 @@ export function ExportVideoDrawer({
   useEffect(() => {
     setAspectRatio(defaultAspectRatio);
   }, [defaultAspectRatio]);
+
+  useEffect(() => {
+    setLocalVisualMode(visualMode ?? timeline.visualMode ?? "broll-type");
+  }, [visualMode, timeline.visualMode]);
+
+  const effectiveVisualMode: VisualMode = visualMode ?? localVisualMode;
 
   const [exporting, setExporting] = useState(false);
   const [progress, setProgress] = useState<ExportProgress | null>(null);
@@ -146,6 +159,7 @@ export function ExportVideoDrawer({
         timeline,
         templates,
         aspectRatio,
+        visualMode: effectiveVisualMode,
         startMs: resolvedRange.startMs,
         endMs: resolvedRange.endMs,
         sessionSongUrl: hasUnmutedSong ? sessionSong?.objectUrl : null,
@@ -155,7 +169,7 @@ export function ExportVideoDrawer({
         rawMediaRegistry,
         fileBaseName:
           backdropMeta?.trackTitle?.trim() || sessionSong?.fileName || "framevault-edit",
-        showTitleHud,
+        showTitleHud: effectiveVisualMode === "pure-kinetic" ? false : showTitleHud,
         signal: controller.signal,
         onProgress: (p) => setProgress(p),
       });
@@ -348,16 +362,64 @@ export function ExportVideoDrawer({
         </div>
       </div>
 
-      <label className="flex cursor-pointer items-center gap-2 text-[11px] text-[#CBD5E1]">
-        <input
-          type="checkbox"
-          checked={showTitleHud}
-          disabled={exporting}
-          onChange={(e) => setShowTitleHud(e.target.checked)}
-          className="h-3.5 w-3.5 rounded border-[#2A3340] bg-[#0B0D10] accent-[#E5A93C]"
-        />
-        <span>Show title HUD overlay</span>
-      </label>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <span className="text-[11px] font-medium text-[#CBD5E1]">Visual Mode:</span>
+          <div
+            role="radiogroup"
+            aria-label="Export visual mode"
+            className="inline-flex rounded-md border border-[#2A3340] bg-[#0B0D10] p-0.5"
+          >
+            <button
+              type="button"
+              role="radio"
+              aria-checked={effectiveVisualMode === "pure-kinetic"}
+              disabled={exporting}
+              onClick={() => {
+                setLocalVisualMode("pure-kinetic");
+                onChangeVisualMode?.("pure-kinetic");
+              }}
+              className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                effectiveVisualMode === "pure-kinetic"
+                  ? "bg-[#2D2414] text-[#FDE68A]"
+                  : "text-[#9AA4B2] hover:text-[#EEF1F5]"
+              }`}
+            >
+              Pure Kinetic
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={effectiveVisualMode === "broll-type"}
+              disabled={exporting}
+              onClick={() => {
+                setLocalVisualMode("broll-type");
+                onChangeVisualMode?.("broll-type");
+              }}
+              className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                effectiveVisualMode === "broll-type"
+                  ? "bg-[#2D2414] text-[#FDE68A]"
+                  : "text-[#9AA4B2] hover:text-[#EEF1F5]"
+              }`}
+            >
+              B-Roll + Type
+            </button>
+          </div>
+        </div>
+
+        {effectiveVisualMode !== "pure-kinetic" && (
+          <label className="flex cursor-pointer items-center gap-2 text-[11px] text-[#CBD5E1]">
+            <input
+              type="checkbox"
+              checked={showTitleHud}
+              disabled={exporting}
+              onChange={(e) => setShowTitleHud(e.target.checked)}
+              className="h-3.5 w-3.5 rounded border-[#2A3340] bg-[#0B0D10] accent-[#E5A93C]"
+            />
+            <span>Show title HUD overlay</span>
+          </label>
+        )}
+      </div>
 
       {/* Live Progress */}
       {exporting && progress && (
