@@ -1,0 +1,142 @@
+import type { PairedBundle, TemplateItem } from "../schemas/template.ts";
+import type { TimelineState } from "../schemas/timeline.ts";
+import type { VideoAnalysis } from "../schemas/videoAnalysis.ts";
+import { createDefaultTimelineState } from "../core/patchEngine.ts";
+
+const STORAGE_KEY = "framevault.vault.v2";
+const TIMELINE_KEY = "framevault.timeline.v2";
+// Warn proactively around ~3.5MB (typical browser localStorage cap is ~5MB UTF-16/UTF-8)
+export const STORAGE_WARN_BYTES = 3_500_000;
+
+export interface VaultState {
+  templates: TemplateItem[];
+  bundles: PairedBundle[];
+  analyses: VideoAnalysis[];
+}
+
+export interface StorageWriteResult {
+  ok: boolean;
+  quotaExceeded: boolean;
+  approxBytes: number;
+  error?: string;
+}
+
+function isQuotaError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { name?: string; code?: number; message?: string };
+  return (
+    e.name === "QuotaExceededError" ||
+    e.name === "NS_ERROR_DOM_QUOTA_REACHED" ||
+    e.code === 22 ||
+    e.code === 1014 ||
+    /quota/i.test(e.message ?? "")
+  );
+}
+
+export function estimateStorageBytes(serialized: string): number {
+  return serialized.length * 2; // UTF-16 JS string footprint in localStorage
+}
+
+export function loadVaultState(): VaultState {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return { templates: [], bundles: [], analyses: [] };
+    const parsed = JSON.parse(raw) as Partial<VaultState>;
+    return {
+      templates: Array.isArray(parsed.templates) ? parsed.templates : [],
+      bundles: Array.isArray(parsed.bundles) ? parsed.bundles : [],
+      analyses: Array.isArray(parsed.analyses) ? parsed.analyses : [],
+    };
+  } catch {
+    return { templates: [], bundles: [], analyses: [] };
+  }
+}
+
+export function saveVaultState(state: VaultState): StorageWriteResult {
+  let serialized = "";
+  try {
+    serialized = JSON.stringify(state);
+    window.localStorage.setItem(STORAGE_KEY, serialized);
+    return {
+      ok: true,
+      quotaExceeded: false,
+      approxBytes: estimateStorageBytes(serialized),
+    };
+  } catch (err: unknown) {
+    const quota = isQuotaError(err);
+    return {
+      ok: false,
+      quotaExceeded: quota,
+      approxBytes: estimateStorageBytes(serialized),
+      error: quota
+        ? "Browser storage is full (QuotaExceededError). Export your Vault JSON now and delete older templates to keep saving."
+        : err instanceof Error
+          ? err.message
+          : "Failed to save Vault to local browser storage.",
+    };
+  }
+}
+
+export function loadTimelineState(): TimelineState {
+  try {
+    const raw = window.localStorage.getItem(TIMELINE_KEY);
+    if (!raw) return createDefaultTimelineState(15_000);
+    const parsed = JSON.parse(raw) as Partial<TimelineState>;
+    if (!parsed || !Array.isArray(parsed.tracks) || parsed.tracks.length === 0) {
+      return createDefaultTimelineState(15_000);
+    }
+    return {
+      id: typeof parsed.id === "string" ? parsed.id : "tl_main",
+      revision: typeof parsed.revision === "number" ? parsed.revision : 0,
+      durationMs: typeof parsed.durationMs === "number" && parsed.durationMs >= 2000 ? parsed.durationMs : 15_000,
+      tracks: parsed.tracks,
+    };
+  } catch {
+    return createDefaultTimelineState(15_000);
+  }
+}
+
+export function saveTimelineState(state: TimelineState): StorageWriteResult {
+  let serialized = "";
+  try {
+    // Strip ephemeral blob: previewUrl strings before persisting to localStorage
+    // while keeping resolvedAsset metadata (title, provider, lockedFields) intact.
+    const sanitized: TimelineState = {
+      ...state,
+      tracks: state.tracks.map((track) => ({
+        ...track,
+        clips: track.clips.map((clip) => {
+          if (clip.resolvedAsset?.provider === "local" && clip.resolvedAsset.previewUrl.startsWith("blob:")) {
+            return {
+              ...clip,
+              resolvedAsset: {
+                ...clip.resolvedAsset,
+                previewUrl: "",
+              },
+            };
+          }
+          return clip;
+        }),
+      })),
+    };
+    serialized = JSON.stringify(sanitized);
+    window.localStorage.setItem(TIMELINE_KEY, serialized);
+    return {
+      ok: true,
+      quotaExceeded: false,
+      approxBytes: estimateStorageBytes(serialized),
+    };
+  } catch (err: unknown) {
+    const quota = isQuotaError(err);
+    return {
+      ok: false,
+      quotaExceeded: quota,
+      approxBytes: estimateStorageBytes(serialized),
+      error: quota
+        ? "Browser storage is full while saving the Timeline. Export your Vault JSON and free space before refreshing."
+        : err instanceof Error
+          ? err.message
+          : "Failed to save Timeline to local browser storage.",
+    };
+  }
+}

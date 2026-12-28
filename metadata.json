@@ -1,0 +1,6 @@
+{
+  "name": "FrameVault",
+  "description": "Modular video reverse-engineering studio, template vault, and mood-paired bundle engine.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
