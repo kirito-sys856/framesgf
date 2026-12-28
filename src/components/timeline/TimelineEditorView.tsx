@@ -20,7 +20,12 @@ import type { AspectRatio } from "../../schemas/common.ts";
 import type { PairedBundle, TemplateItem } from "../../schemas/template.ts";
 import type { StockMediaAsset } from "../../schemas/media.ts";
 import type { ResolvedAudioAsset } from "../../schemas/videoAnalysis.ts";
-import type { TimelineClip, TimelinePatch, TimelineState } from "../../schemas/timeline.ts";
+import type {
+  SessionRawMediaItem,
+  TimelineClip,
+  TimelinePatch,
+  TimelineState,
+} from "../../schemas/timeline.ts";
 import {
   bundleToTimelinePatch,
   createAddTemplatePatch,
@@ -52,6 +57,7 @@ interface TimelineEditorViewProps {
   songMuted?: boolean;
   backdropMeta?: PreviewBackdropMeta | null;
   bgMedia?: SessionBgMedia | null;
+  rawMediaRegistry?: Record<string, SessionRawMediaItem>;
   defaultAspectRatio?: AspectRatio;
   onAttachSongFile?: (file: File) => void;
   onClearSong?: () => void;
@@ -104,6 +110,7 @@ export function TimelineEditorView({
   songMuted = false,
   backdropMeta = null,
   bgMedia = null,
+  rawMediaRegistry,
   defaultAspectRatio = "9:16",
   onAttachSongFile,
   onClearSong,
@@ -640,6 +647,7 @@ export function TimelineEditorView({
           songMuted={songMuted}
           backdropMeta={backdropMeta}
           bgMedia={bgMedia}
+          rawMediaRegistry={rawMediaRegistry}
           defaultAspectRatio={aspectRatio}
           onClose={() => setShowExportDrawer(false)}
           onPausePreview={() => {
@@ -667,6 +675,7 @@ export function TimelineEditorView({
             playing={playing}
             backdropMeta={backdropMeta}
             bgMedia={bgMedia}
+            rawMediaRegistry={rawMediaRegistry}
             onAttachBgMedia={onAttachBgMedia}
             onClearBgMedia={onClearBgMedia}
           />

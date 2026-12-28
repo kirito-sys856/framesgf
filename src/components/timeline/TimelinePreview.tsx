@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ImagePlus, X } from "lucide-react";
 import type { AspectRatio } from "../../schemas/common.ts";
 import type { TemplateItem } from "../../schemas/template.ts";
-import type { TimelineClip, TimelineState } from "../../schemas/timeline.ts";
+import type { SessionRawMediaItem, TimelineClip, TimelineState } from "../../schemas/timeline.ts";
 import { buildProxiedMediaUrl, clipToStockMediaAsset } from "../../schemas/media.ts";
 import { gridToCssTemplate } from "../../core/gridMath.ts";
 import {
@@ -51,6 +51,7 @@ interface TimelinePreviewProps {
   playing?: boolean;
   backdropMeta?: PreviewBackdropMeta | null;
   bgMedia?: SessionBgMedia | null;
+  rawMediaRegistry?: Record<string, SessionRawMediaItem>;
   showTitleHud?: boolean;
   onAttachBgMedia?: (file: File) => void;
   onClearBgMedia?: () => void;
@@ -106,6 +107,7 @@ export function TimelinePreview({
   playing = false,
   backdropMeta,
   bgMedia,
+  rawMediaRegistry,
   showTitleHud = false,
   onAttachBgMedia,
   onClearBgMedia,
@@ -221,34 +223,68 @@ export function TimelinePreview({
   const activeLayoutClip = activeByKind.video[0];
   const activeStockMedia = useMemo(() => clipToStockMediaAsset(activeLayoutClip), [activeLayoutClip]);
 
-  const resolvedBgMedia: (SessionBgMedia & { clipStartMs?: number }) | null = useMemo(() => {
-    if (bgMedia && bgMedia.objectUrl !== failedMediaUrl) {
-      return bgMedia;
-    }
-    if (activeStockMedia) {
-      const proxiedUrl = buildProxiedMediaUrl(activeStockMedia.mediaUrl);
-      if (proxiedUrl && proxiedUrl !== failedMediaUrl) {
+  const activeRawAsset = useMemo(() => {
+    const rawId =
+      activeLayoutClip?.rawAssetId ||
+      (typeof activeLayoutClip?.params.rawAssetId === "string"
+        ? activeLayoutClip.params.rawAssetId
+        : "");
+    return rawId ? rawMediaRegistry?.[rawId] ?? null : null;
+  }, [activeLayoutClip, rawMediaRegistry]);
+
+  const resolvedBgMedia: (SessionBgMedia & { clipStartMs?: number; sourceStartMs?: number }) | null =
+    useMemo(() => {
+      if (bgMedia && bgMedia.objectUrl !== failedMediaUrl) {
+        return bgMedia;
+      }
+      if (activeRawAsset && activeRawAsset.objectUrl !== failedMediaUrl) {
+        const sourceStartMs =
+          typeof activeLayoutClip?.sourceStartMs === "number"
+            ? activeLayoutClip.sourceStartMs
+            : Number(activeLayoutClip?.params.sourceStartMs ?? 0);
         return {
-          fileName: activeStockMedia.title,
-          objectUrl: proxiedUrl,
-          kind: activeStockMedia.type,
+          fileName: activeRawAsset.name,
+          objectUrl: activeRawAsset.objectUrl,
+          kind: activeRawAsset.kind,
           clipStartMs: activeLayoutClip?.startMs ?? 0,
+          sourceStartMs: Number.isFinite(sourceStartMs) ? Math.max(0, sourceStartMs) : 0,
         };
       }
-    }
-    return null;
-  }, [bgMedia, activeStockMedia, activeLayoutClip?.startMs, failedMediaUrl]);
+      if (activeStockMedia) {
+        const proxiedUrl = buildProxiedMediaUrl(activeStockMedia.mediaUrl);
+        if (proxiedUrl && proxiedUrl !== failedMediaUrl) {
+          return {
+            fileName: activeStockMedia.title,
+            objectUrl: proxiedUrl,
+            kind: activeStockMedia.type,
+            clipStartMs: activeLayoutClip?.startMs ?? 0,
+            sourceStartMs: 0,
+          };
+        }
+      }
+      return null;
+    }, [
+      bgMedia,
+      activeRawAsset,
+      activeStockMedia,
+      activeLayoutClip?.startMs,
+      activeLayoutClip?.sourceStartMs,
+      activeLayoutClip?.params.sourceStartMs,
+      failedMediaUrl,
+    ]);
 
-  // Sync optional local or proxied stock background <video> with playhead & play state
+  // Sync optional local, raw-clip, or proxied stock background <video> with playhead & sourceStartMs
   useEffect(() => {
     const vid = bgVideoRef.current;
     if (!vid || resolvedBgMedia?.kind !== "video") return;
     const offsetBase = resolvedBgMedia.clipStartMs ?? 0;
-    const targetSec = Math.max(0, (playheadMs - offsetBase) / 1000);
-    if (Math.abs(vid.currentTime - targetSec) > (playing ? 0.28 : 0.08)) {
+    const sourceStartSec = Math.max(0, (resolvedBgMedia.sourceStartMs ?? 0) / 1000);
+    const targetSec = sourceStartSec + Math.max(0, (playheadMs - offsetBase) / 1000);
+    const dur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : 0;
+    const wrappedTargetSec = dur > 0 ? targetSec % dur : targetSec;
+    if (Math.abs(vid.currentTime - wrappedTargetSec) > (playing ? 0.28 : 0.08)) {
       try {
-        vid.currentTime =
-          Number.isFinite(vid.duration) && vid.duration > 0 ? targetSec % vid.duration : targetSec;
+        vid.currentTime = wrappedTargetSec;
       } catch {
         // Ignore seek before metadata ready
       }
@@ -427,12 +463,12 @@ export function TimelinePreview({
             className="absolute inset-0 h-full w-full object-cover"
           />
 
-          {/* Optional Session-Only Local or Proxied Stock Background Photo / Video */}
+          {/* Optional Session-Only Local, Raw-Clip, or Proxied Stock Background Photo / Video */}
           {resolvedBgMedia?.kind === "image" && (
             <img
               key={resolvedBgMedia.objectUrl}
               src={resolvedBgMedia.objectUrl}
-              crossOrigin="anonymous"
+              crossOrigin={resolvedBgMedia.objectUrl.startsWith("blob:") ? undefined : "anonymous"}
               alt={resolvedBgMedia.fileName}
               onError={() => setFailedMediaUrl(resolvedBgMedia.objectUrl)}
               className="absolute inset-0 h-full w-full object-cover"
@@ -443,7 +479,7 @@ export function TimelinePreview({
               key={resolvedBgMedia.objectUrl}
               ref={bgVideoRef}
               src={resolvedBgMedia.objectUrl}
-              crossOrigin="anonymous"
+              crossOrigin={resolvedBgMedia.objectUrl.startsWith("blob:") ? undefined : "anonymous"}
               muted
               playsInline
               loop

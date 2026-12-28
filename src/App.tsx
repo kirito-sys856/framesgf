@@ -1,13 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Download, AlertTriangle } from "lucide-react";
 import type { PairedBundle, TemplateItem } from "./schemas/template.ts";
-import type { TimelinePatch, TimelineState } from "./schemas/timeline.ts";
+import type { SessionRawMediaItem, TimelinePatch, TimelineState } from "./schemas/timeline.ts";
 import type { ResolvedAudioAsset, VideoAnalysis } from "./schemas/videoAnalysis.ts";
 import type { EditingSkillCard, SwipeEntry } from "./schemas/growth.ts";
 import type { SavedDirectorPlan } from "./schemas/director.ts";
 import type { AspectRatio } from "./schemas/common.ts";
 import type { StockMediaAsset } from "./schemas/media.ts";
 import { buildProxiedMediaUrl, stockMediaToClipParams } from "./schemas/media.ts";
+import { mergeBundlesWithBuiltins, mergeTemplatesWithBuiltins } from "./core/builtinBundles.ts";
 import { DEFAULT_TRACK_IDS, applyTimelinePatch, undoTimelinePatch } from "./core/patchEngine.ts";
 import { sfxEngine } from "./audio/sfxEngine.ts";
 import { mergeVaultData, parseVaultImport, serializeVaultExport } from "./core/vaultIO.ts";
@@ -37,6 +38,158 @@ import { SongDirectorView } from "./components/director/SongDirectorView.tsx";
 
 type ActiveTab = "analyze" | "vault" | "bundles" | "timeline" | "director" | "upload-desk";
 
+const MAX_RAW_FILES = 20;
+const RAW_PROBE_TIMEOUT_MS = 8_000;
+
+function makeRawAssetId(): string {
+  const suffix =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID().slice(0, 10)
+      : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  return `raw_${suffix}`;
+}
+
+function inferRawMediaKind(file: File): "video" | "image" | null {
+  const lower = file.name.toLowerCase();
+  if (file.type.startsWith("video/") || /\.(mp4|mov|webm|m4v)$/.test(lower)) {
+    return "video";
+  }
+  if (file.type.startsWith("image/") || /\.(jpe?g|png|webp|gif)$/.test(lower)) {
+    return "image";
+  }
+  return null;
+}
+
+async function probeRawMediaFile(
+  file: File
+): Promise<
+  { ok: true; item: SessionRawMediaItem } | { ok: false; fileName: string; reason: string }
+> {
+  const kind = inferRawMediaKind(file);
+  if (!kind) {
+    return { ok: false, fileName: file.name, reason: "unsupported file type" };
+  }
+  const objectUrl = URL.createObjectURL(file);
+
+  if (kind === "image") {
+    return await new Promise((resolve) => {
+      const img = new Image();
+      let settled = false;
+      const done = (ok: boolean, reason?: string) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        img.onload = null;
+        img.onerror = null;
+        if (!ok || img.naturalWidth <= 0 || img.naturalHeight <= 0) {
+          URL.revokeObjectURL(objectUrl);
+          resolve({ ok: false, fileName: file.name, reason: reason ?? "image could not load" });
+        } else {
+          resolve({
+            ok: true,
+            item: {
+              id: makeRawAssetId(),
+              name: file.name,
+              kind: "image",
+              objectUrl,
+              durationMs: 3_000,
+              width: img.naturalWidth,
+              height: img.naturalHeight,
+            },
+          });
+        }
+      };
+      const timer = window.setTimeout(() => done(false, "timed out"), RAW_PROBE_TIMEOUT_MS);
+      img.onload = () => done(true);
+      img.onerror = () => done(false, "image decode error");
+      img.src = objectUrl;
+    });
+  }
+
+  return await new Promise((resolve) => {
+    const video = document.createElement("video");
+    video.preload = "metadata";
+    video.muted = true;
+    video.playsInline = true;
+
+    let settled = false;
+    const cleanupVideo = () => {
+      video.onloadeddata = null;
+      video.onerror = null;
+      video.pause();
+      video.removeAttribute("src");
+      video.load();
+    };
+
+    const done = (ok: boolean, reason?: string) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      const width = video.videoWidth;
+      const height = video.videoHeight;
+      const rawDur = video.duration;
+      cleanupVideo();
+      if (!ok || width <= 0 || height <= 0) {
+        URL.revokeObjectURL(objectUrl);
+        resolve({
+          ok: false,
+          fileName: file.name,
+          reason: reason ?? "video codec unsupported in browser (0px frame)",
+        });
+      } else {
+        const durationMs =
+          Number.isFinite(rawDur) && rawDur > 0
+            ? Math.max(1_200, Math.round(rawDur * 1000))
+            : 4_000;
+        resolve({
+          ok: true,
+          item: {
+            id: makeRawAssetId(),
+            name: file.name,
+            kind: "video",
+            objectUrl,
+            durationMs,
+            width,
+            height,
+          },
+        });
+      }
+    };
+
+    const timer = window.setTimeout(() => {
+      done(video.videoWidth > 0 && video.videoHeight > 0, "video load timed out");
+    }, RAW_PROBE_TIMEOUT_MS);
+    video.onloadeddata = () => done(true);
+    video.onerror = () => done(false, "unsupported video codec or corrupt file");
+    video.src = objectUrl;
+    video.load();
+  });
+}
+
+function collectReferencedRawIds(
+  tl: TimelineState,
+  undo: TimelinePatch[],
+  redo: TimelinePatch[]
+): Set<string> {
+  const ids = new Set<string>();
+  for (const track of tl.tracks) {
+    for (const clip of track.clips) {
+      const id =
+        clip.rawAssetId || (typeof clip.params.rawAssetId === "string" ? clip.params.rawAssetId : "");
+      if (id) ids.add(id);
+    }
+  }
+  for (const patch of [...undo, ...redo]) {
+    for (const snap of patch.previousClips ?? []) {
+      const id =
+        snap.clip.rawAssetId ||
+        (typeof snap.clip.params.rawAssetId === "string" ? snap.clip.params.rawAssetId : "");
+      if (id) ids.add(id);
+    }
+  }
+  return ids;
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>("analyze");
   const [geminiConfigured, setGeminiConfigured] = useState<boolean>(true);
@@ -59,8 +212,13 @@ export default function App() {
   const [backdropMeta, setBackdropMeta] = useState<PreviewBackdropMeta | null>(null);
   const [timelineAspectRatio, setTimelineAspectRatio] = useState<AspectRatio>("9:16");
   const [bgMedia, setBgMedia] = useState<SessionBgMedia | null>(null);
+  const [rawMediaRegistry, setRawMediaRegistry] = useState<Record<string, SessionRawMediaItem>>({});
+  const [activeRawIds, setActiveRawIds] = useState<string[]>([]);
+  const [rawMediaWarnings, setRawMediaWarnings] = useState<string[]>([]);
+  const [probingRawMedia, setProbingRawMedia] = useState(false);
   const sessionSongUrlRef = useRef<string | null>(null);
   const bgMediaUrlRef = useRef<string | null>(null);
+  const rawMediaRegistryRef = useRef<Record<string, SessionRawMediaItem>>({});
 
   useEffect(() => {
     sessionSongUrlRef.current = sessionSong?.objectUrl ?? null;
@@ -71,6 +229,38 @@ export default function App() {
   }, [bgMedia]);
 
   useEffect(() => {
+    rawMediaRegistryRef.current = rawMediaRegistry;
+  }, [rawMediaRegistry]);
+
+  // Revoke & prune any raw media entries no longer in the active tray AND no longer referenced by timeline/undo/redo
+  useEffect(() => {
+    const referenced = collectReferencedRawIds(timeline, undoStack, redoStack);
+    const activeSet = new Set(activeRawIds);
+    const toRemove = Object.keys(rawMediaRegistry).filter(
+      (id) => !activeSet.has(id) && !referenced.has(id)
+    );
+    if (toRemove.length === 0) return;
+
+    for (const id of toRemove) {
+      const url = rawMediaRegistry[id]?.objectUrl;
+      if (url?.startsWith("blob:")) {
+        URL.revokeObjectURL(url);
+      }
+    }
+    setRawMediaRegistry((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const id of toRemove) {
+        if (id in next) {
+          delete next[id];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [timeline, undoStack, redoStack, activeRawIds, rawMediaRegistry]);
+
+  useEffect(() => {
     return () => {
       if (sessionSongUrlRef.current?.startsWith("blob:")) {
         URL.revokeObjectURL(sessionSongUrlRef.current);
@@ -78,8 +268,23 @@ export default function App() {
       if (bgMediaUrlRef.current?.startsWith("blob:")) {
         URL.revokeObjectURL(bgMediaUrlRef.current);
       }
+      for (const item of Object.values(rawMediaRegistryRef.current)) {
+        if (item.objectUrl.startsWith("blob:")) {
+          URL.revokeObjectURL(item.objectUrl);
+        }
+      }
     };
   }, []);
+
+  const effectiveTemplates = useMemo(() => mergeTemplatesWithBuiltins(templates), [templates]);
+  const effectiveBundles = useMemo(() => mergeBundlesWithBuiltins(bundles), [bundles]);
+  const activeRawMediaItems = useMemo(
+    () =>
+      activeRawIds
+        .map((id) => rawMediaRegistry[id])
+        .filter((x): x is SessionRawMediaItem => Boolean(x)),
+    [activeRawIds, rawMediaRegistry]
+  );
 
   const [storageWarnings, setStorageWarnings] = useState<
     Partial<
@@ -308,7 +513,7 @@ export default function App() {
     ): { ok: boolean; error?: string } => {
       const res = applyTimelinePatch(timeline, patch, {
         ...options,
-        templates,
+        templates: effectiveTemplates,
       });
       if (!res.ok) {
         return { ok: false, error: res.error };
@@ -318,7 +523,7 @@ export default function App() {
       setRedoStack([]);
       return { ok: true };
     },
-    [timeline, templates]
+    [timeline, effectiveTemplates]
   );
 
   const handleUndo = useCallback(() => {
@@ -340,7 +545,7 @@ export default function App() {
         const res = applyTimelinePatch(current, rebased, {
           approvalGranted: true,
           allowLockedOverride: true,
-          templates,
+          templates: effectiveTemplates,
         });
         if (res.ok) {
           setUndoStack((u) => [...u, res.appliedPatch]);
@@ -350,7 +555,7 @@ export default function App() {
       });
       return prev.slice(0, -1);
     });
-  }, [templates]);
+  }, [effectiveTemplates]);
 
   const handleToggleTrackLock = useCallback((trackId: string) => {
     setTimeline((prev) => ({
@@ -618,6 +823,70 @@ export default function App() {
     });
   }, []);
 
+  const handleAddRawMediaFiles = useCallback(
+    async (fileList: FileList | File[]) => {
+      const incoming = Array.from(fileList);
+      if (incoming.length === 0) return;
+      const remainingSlots = Math.max(0, MAX_RAW_FILES - activeRawIds.length);
+      if (remainingSlots === 0) {
+        setRawMediaWarnings((prev) => [
+          ...prev,
+          `Raw clip limit (${MAX_RAW_FILES}) reached — remove a clip before adding more.`,
+        ]);
+        return;
+      }
+
+      const accepted = incoming.slice(0, remainingSlots);
+      const overflowCount = incoming.length - accepted.length;
+
+      setProbingRawMedia(true);
+      const nextWarnings: string[] = [];
+      const probedItems: SessionRawMediaItem[] = [];
+
+      try {
+        for (const file of accepted) {
+          const res = await probeRawMediaFile(file);
+          if (res.ok) {
+            probedItems.push(res.item);
+          } else {
+            nextWarnings.push(`Skipped "${res.fileName}" (${res.reason})`);
+          }
+        }
+      } finally {
+        setProbingRawMedia(false);
+      }
+
+      if (overflowCount > 0) {
+        nextWarnings.push(`Skipped ${overflowCount} extra file(s) above ${MAX_RAW_FILES}-file cap.`);
+      }
+
+      if (probedItems.length > 0) {
+        setRawMediaRegistry((prev) => {
+          const next = { ...prev };
+          for (const item of probedItems) {
+            next[item.id] = item;
+          }
+          return next;
+        });
+        setActiveRawIds((prev) => [...prev, ...probedItems.map((p) => p.id)]);
+      }
+
+      if (nextWarnings.length > 0) {
+        setRawMediaWarnings((prev) => [...prev, ...nextWarnings]);
+      }
+    },
+    [activeRawIds.length]
+  );
+
+  const handleRemoveRawMediaFile = useCallback((id: string) => {
+    setActiveRawIds((prev) => prev.filter((itemId) => itemId !== id));
+  }, []);
+
+  const handleClearRawMediaFiles = useCallback(() => {
+    setActiveRawIds([]);
+    setRawMediaWarnings([]);
+  }, []);
+
   const handleResetTimeline = useCallback(
     (nextState: TimelineState, options?: { preserveSong?: boolean }) => {
       sfxEngine.stopAll();
@@ -767,14 +1036,15 @@ export default function App() {
           <TimelineEditorView
             geminiConfigured={geminiConfigured}
             timeline={timeline}
-            templates={templates}
-            bundles={bundles}
+            templates={effectiveTemplates}
+            bundles={effectiveBundles}
             canUndo={undoStack.length > 0}
             canRedo={redoStack.length > 0}
             sessionSong={sessionSong}
             songMuted={songMuted}
             backdropMeta={backdropMeta}
             bgMedia={bgMedia}
+            rawMediaRegistry={rawMediaRegistry}
             defaultAspectRatio={timelineAspectRatio}
             onAttachSongFile={handleAttachSongFile}
             onClearSong={handleClearSong}
@@ -800,10 +1070,20 @@ export default function App() {
         {activeTab === "director" && (
           <SongDirectorView
             geminiConfigured={geminiConfigured}
-            bundles={bundles}
-            templates={templates}
+            userBundles={bundles}
+            userTemplates={templates}
+            bundles={effectiveBundles}
+            templates={effectiveTemplates}
             timeline={timeline}
             savedPlans={directorPlans}
+            rawMediaItems={activeRawMediaItems}
+            rawMediaWarnings={rawMediaWarnings}
+            probingRawMedia={probingRawMedia}
+            maxRawFiles={MAX_RAW_FILES}
+            onAddRawMediaFiles={handleAddRawMediaFiles}
+            onRemoveRawMediaFile={handleRemoveRawMediaFile}
+            onClearRawMediaFiles={handleClearRawMediaFiles}
+            onDismissRawMediaWarnings={() => setRawMediaWarnings([])}
             onSavePlan={(plan) => setDirectorPlans((prev) => [plan, ...prev])}
             onDeletePlan={(id) => setDirectorPlans((prev) => prev.filter((p) => p.id !== id))}
             onLoadTimelineState={handleResetTimeline}

@@ -103,16 +103,29 @@ export function sanitizeTimelineState(timeline: TimelineState): TimelineState {
       locked: Boolean(track.locked),
       muted: Boolean(track.muted),
       clips: track.clips.map((clip) => {
-        if (clip.resolvedAsset?.provider === "local" && clip.resolvedAsset.previewUrl.startsWith("blob:")) {
+        const safeSourceStart =
+          typeof clip.sourceStartMs === "number" &&
+          Number.isFinite(clip.sourceStartMs) &&
+          clip.sourceStartMs >= 0
+            ? Math.round(clip.sourceStartMs)
+            : undefined;
+        const normalizedClip =
+          safeSourceStart !== undefined
+            ? { ...clip, sourceStartMs: safeSourceStart }
+            : clip;
+        if (
+          normalizedClip.resolvedAsset?.provider === "local" &&
+          normalizedClip.resolvedAsset.previewUrl.startsWith("blob:")
+        ) {
           return {
-            ...clip,
+            ...normalizedClip,
             resolvedAsset: {
-              ...clip.resolvedAsset,
+              ...normalizedClip.resolvedAsset,
               previewUrl: "",
             },
           };
         }
-        return clip;
+        return normalizedClip;
       }),
     })),
   };

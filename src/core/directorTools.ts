@@ -162,7 +162,7 @@ export function findBestBundleMatches(
     updatedAt: b.updatedAt,
   }));
 
-  return findBestMoodMatches(anchor, pool, limit)
+  return findBestMoodMatches(anchor, pool, bundles.length)
     .map((m) => {
       const bundle = bundleById.get(m.item.id);
       if (!bundle) return null;
@@ -172,7 +172,14 @@ export function findBestBundleMatches(
         styleDna: buildBundleStyleDna(bundle, templates),
       };
     })
-    .filter((x): x is MatchedBundleResult => x !== null);
+    .filter((x): x is MatchedBundleResult => x !== null)
+    .sort((a, b) => {
+      if (b.matchScore !== a.matchScore) return b.matchScore - a.matchScore;
+      const aBuiltin = a.bundle.isBuiltin ? 1 : 0;
+      const bBuiltin = b.bundle.isBuiltin ? 1 : 0;
+      return aBuiltin - bBuiltin;
+    })
+    .slice(0, limit);
 }
 
 /**

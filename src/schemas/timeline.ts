@@ -10,12 +10,24 @@ import type {
 
 export type TimelineTrackKind = "video" | "overlay" | "text" | "fx" | "audio" | "sfx";
 
+export interface SessionRawMediaItem {
+  id: string;
+  name: string;
+  kind: "video" | "image";
+  objectUrl: string;
+  durationMs: number;
+  width: number;
+  height: number;
+}
+
 export interface TimelineClip {
   id: string;
   trackId: string;
   label: string;
   startMs: number;
   endMs: number;
+  sourceStartMs?: number;
+  rawAssetId?: string;
   templateId?: string;
   lockedFields: string[];
   fieldSource: Record<string, FieldSource>;

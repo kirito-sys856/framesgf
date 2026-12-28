@@ -1,5 +1,5 @@
 import type { TemplateItem } from "../schemas/template.ts";
-import type { TimelineClip, TimelineState } from "../schemas/timeline.ts";
+import type { SessionRawMediaItem, TimelineClip, TimelineState } from "../schemas/timeline.ts";
 import { buildProxiedMediaUrl, clipToStockMediaAsset } from "../schemas/media.ts";
 import {
   TYPOGRAPHY_PRESETS,
@@ -85,6 +85,7 @@ export interface ExportTimelineOptions {
   includeAudio?: boolean;
   backdropMeta?: PreviewBackdropMeta | null;
   bgMedia?: SessionBgMedia | null;
+  rawMediaRegistry?: Record<string, SessionRawMediaItem>;
   fileBaseName?: string;
   showTitleHud?: boolean;
   signal?: AbortSignal;
@@ -1352,7 +1353,9 @@ function computeMotionMatrix(
 async function loadImageElement(objectUrl: string): Promise<HTMLImageElement | null> {
   return new Promise((resolve) => {
     const img = new Image();
-    img.crossOrigin = "anonymous";
+    if (!objectUrl.startsWith("blob:")) {
+      img.crossOrigin = "anonymous";
+    }
     img.onload = () => resolve(img);
     img.onerror = () => resolve(null);
     img.src = objectUrl;
@@ -1420,6 +1423,7 @@ function drawExportFrame(params: {
   loadedImage: HTMLImageElement | null;
   loadedVideo: HTMLVideoElement | null;
   stockMediaByUrl: Map<string, HTMLImageElement | HTMLVideoElement>;
+  rawMediaByAssetId: Map<string, HTMLImageElement | HTMLVideoElement>;
   trackLabel: string;
   showTitleHud?: boolean;
 }): void {
@@ -1435,6 +1439,7 @@ function drawExportFrame(params: {
     loadedImage,
     loadedVideo,
     stockMediaByUrl,
+    rawMediaByAssetId,
     trackLabel,
     showTitleHud = false,
   } = params;
@@ -1496,9 +1501,16 @@ function drawExportFrame(params: {
   const activeStockAsset = clipToStockMediaAsset(activeVideoClip);
   const activeClipProxiedUrl = activeStockAsset ? buildProxiedMediaUrl(activeStockAsset.mediaUrl) : "";
   const activeClipMedia = activeClipProxiedUrl ? stockMediaByUrl.get(activeClipProxiedUrl) ?? null : null;
+  const activeRawAssetId =
+    activeVideoClip?.rawAssetId ||
+    (typeof activeVideoClip?.params.rawAssetId === "string" ? activeVideoClip.params.rawAssetId : "");
+  const activeRawMedia = activeRawAssetId ? rawMediaByAssetId.get(activeRawAssetId) ?? null : null;
 
   const chosenMedia: HTMLImageElement | HTMLVideoElement | null =
-    loadedImage ?? (loadedVideo && loadedVideo.readyState >= 2 ? loadedVideo : null) ?? activeClipMedia;
+    loadedImage ??
+    (loadedVideo && loadedVideo.readyState >= 2 ? loadedVideo : null) ??
+    activeRawMedia ??
+    activeClipMedia;
 
   const parallax = computeParallaxLayers({
     clip: activeVideoClip,
@@ -2056,6 +2068,7 @@ export async function exportTimelineVideo(options: ExportTimelineOptions): Promi
   let loadedImage: HTMLImageElement | null = null;
   let loadedVideo: HTMLVideoElement | null = null;
   const stockMediaByUrl = new Map<string, HTMLImageElement | HTMLVideoElement>();
+  const rawMediaByAssetId = new Map<string, HTMLImageElement | HTMLVideoElement>();
   let audioCtx: AudioContext | null = null;
   let audioSource: AudioBufferSourceNode | null = null;
   let audioDest: MediaStreamAudioDestinationNode | null = null;
@@ -2109,6 +2122,14 @@ export async function exportTimelineVideo(options: ExportTimelineOptions): Promi
       }
     }
     stockMediaByUrl.clear();
+    for (const el of rawMediaByAssetId.values()) {
+      if (el instanceof HTMLVideoElement) {
+        el.pause();
+        el.removeAttribute("src");
+        el.load();
+      }
+    }
+    rawMediaByAssetId.clear();
     canvasStream?.getTracks().forEach((track) => track.stop());
     combinedStream?.getTracks().forEach((track) => track.stop());
   };
@@ -2120,18 +2141,39 @@ export async function exportTimelineVideo(options: ExportTimelineOptions): Promi
       loadedVideo = await loadVideoElement(options.bgMedia.objectUrl, range.startMs / 1000);
     }
 
-    // Preload per-clip stock B-roll media via /api/media/proxy (crossOrigin="anonymous") when no explicit bgMedia overrides
+    // Preload per-clip raw & stock B-roll media when no explicit bgMedia overrides
     if (!loadedImage && !loadedVideo) {
       const videoTrack = options.timeline.tracks.find((t) => !t.muted && t.kind === "video");
-      const seenUrls = new Set<string>();
+      const seenStockUrls = new Set<string>();
+      const seenRawIds = new Set<string>();
       for (const clip of videoTrack?.clips ?? []) {
         if (options.signal?.aborted) break;
         if (clip.endMs < range.startMs || clip.startMs > range.endMs) continue;
+
+        const rawId =
+          clip.rawAssetId || (typeof clip.params.rawAssetId === "string" ? clip.params.rawAssetId : "");
+        const rawItem = rawId ? options.rawMediaRegistry?.[rawId] : undefined;
+        if (rawItem && !seenRawIds.has(rawItem.id)) {
+          seenRawIds.add(rawItem.id);
+          if (rawItem.kind === "image") {
+            const img = await loadImageElement(rawItem.objectUrl);
+            if (img) rawMediaByAssetId.set(rawItem.id, img);
+          } else {
+            const clipSrcStartMs =
+              typeof clip.sourceStartMs === "number"
+                ? clip.sourceStartMs
+                : Number(clip.params.sourceStartMs ?? 0);
+            const vid = await loadVideoElement(rawItem.objectUrl, Math.max(0, clipSrcStartMs / 1000));
+            if (vid) rawMediaByAssetId.set(rawItem.id, vid);
+          }
+          continue;
+        }
+
         const asset = clipToStockMediaAsset(clip);
         if (!asset) continue;
         const proxied = buildProxiedMediaUrl(asset.mediaUrl);
-        if (!proxied || seenUrls.has(proxied)) continue;
-        seenUrls.add(proxied);
+        if (!proxied || seenStockUrls.has(proxied)) continue;
+        seenStockUrls.add(proxied);
         if (asset.type === "image") {
           const img = await loadImageElement(proxied);
           if (img) stockMediaByUrl.set(proxied, img);
@@ -2239,6 +2281,7 @@ export async function exportTimelineVideo(options: ExportTimelineOptions): Promi
       loadedImage,
       loadedVideo,
       stockMediaByUrl,
+      rawMediaByAssetId,
       trackLabel,
       showTitleHud: Boolean(options.showTitleHud),
     });
@@ -2365,6 +2408,7 @@ export async function exportTimelineVideo(options: ExportTimelineOptions): Promi
     const startedAt = performance.now();
     const frameIntervalMs = 1000 / EXPORT_FPS;
     let lastDrawAt = -frameIntervalMs;
+    let lastActiveClipId: string | null = null;
     let finishedLoop = false;
 
     const tick = () => {
@@ -2396,33 +2440,65 @@ export async function exportTimelineVideo(options: ExportTimelineOptions): Promi
             }
           }
         }
-        // Keep active per-clip stock video synced during recording
-        if (!loadedImage && !loadedVideo && stockMediaByUrl.size > 0) {
+        // Keep active per-clip raw & stock videos synced with exact sourceStartMs + cut-boundary seeks
+        if (!loadedImage && !loadedVideo && (rawMediaByAssetId.size > 0 || stockMediaByUrl.size > 0)) {
           const vTrack = options.timeline.tracks.find((t) => !t.muted && t.kind === "video");
           const activeClip = vTrack?.clips.find((c) => playheadMs >= c.startMs && playheadMs <= c.endMs);
+          const clipChanged = (activeClip?.id ?? null) !== lastActiveClipId;
+          lastActiveClipId = activeClip?.id ?? null;
+
+          const activeRawId =
+            activeClip?.rawAssetId ||
+            (typeof activeClip?.params.rawAssetId === "string" ? activeClip.params.rawAssetId : "");
           const activeAsset = clipToStockMediaAsset(activeClip);
-          const activeProxied = activeAsset ? buildProxiedMediaUrl(activeAsset.mediaUrl) : "";
+          const activeProxied = !activeRawId && activeAsset ? buildProxiedMediaUrl(activeAsset.mediaUrl) : "";
+
+          const sourceStartMs =
+            typeof activeClip?.sourceStartMs === "number"
+              ? activeClip.sourceStartMs
+              : Number(activeClip?.params.sourceStartMs ?? 0);
+          const targetRawSec = Math.max(
+            0,
+            (Math.max(0, sourceStartMs) + Math.max(0, playheadMs - (activeClip?.startMs ?? 0))) / 1000
+          );
+
+          for (const [assetId, mediaEl] of rawMediaByAssetId.entries()) {
+            if (!(mediaEl instanceof HTMLVideoElement)) continue;
+            if (assetId === activeRawId) {
+              const dur =
+                Number.isFinite(mediaEl.duration) && mediaEl.duration > 0 ? mediaEl.duration : 0;
+              const wrappedSec = dur > 0 ? targetRawSec % dur : targetRawSec;
+              if (clipChanged || mediaEl.paused || Math.abs(mediaEl.currentTime - wrappedSec) > 0.35) {
+                try {
+                  mediaEl.currentTime = wrappedSec;
+                } catch {
+                  // Ignore seek errors
+                }
+              }
+              if (mediaEl.paused) {
+                void mediaEl.play().catch(() => {});
+              }
+            } else if (!mediaEl.paused) {
+              mediaEl.pause();
+            }
+          }
+
           for (const [url, mediaEl] of stockMediaByUrl.entries()) {
             if (!(mediaEl instanceof HTMLVideoElement)) continue;
             if (url === activeProxied) {
               const targetSec = Math.max(0, (playheadMs - (activeClip?.startMs ?? 0)) / 1000);
+              const dur =
+                Number.isFinite(mediaEl.duration) && mediaEl.duration > 0 ? mediaEl.duration : 0;
+              const wrappedSec = dur > 0 ? targetSec % dur : targetSec;
+              if (clipChanged || mediaEl.paused || Math.abs(mediaEl.currentTime - wrappedSec) > 0.45) {
+                try {
+                  mediaEl.currentTime = wrappedSec;
+                } catch {
+                  // Ignore seek errors
+                }
+              }
               if (mediaEl.paused) {
-                try {
-                  const dur =
-                    Number.isFinite(mediaEl.duration) && mediaEl.duration > 0 ? mediaEl.duration : 0;
-                  mediaEl.currentTime = dur > 0 ? targetSec % dur : targetSec;
-                } catch {
-                  // Ignore seek errors
-                }
                 void mediaEl.play().catch(() => {});
-              } else if (Math.abs(mediaEl.currentTime - targetSec) > 0.45) {
-                try {
-                  const dur =
-                    Number.isFinite(mediaEl.duration) && mediaEl.duration > 0 ? mediaEl.duration : 0;
-                  mediaEl.currentTime = dur > 0 ? targetSec % dur : targetSec;
-                } catch {
-                  // Ignore seek errors
-                }
               }
             } else if (!mediaEl.paused) {
               mediaEl.pause();
@@ -2441,6 +2517,7 @@ export async function exportTimelineVideo(options: ExportTimelineOptions): Promi
           loadedImage,
           loadedVideo,
           stockMediaByUrl,
+          rawMediaByAssetId,
           trackLabel,
           showTitleHud: Boolean(options.showTitleHud),
         });

@@ -86,6 +86,13 @@ import {
 import { appendUnsplashUtm } from "../schemas/media";
 import { createUnsplashRateLimiter } from "../../server/routes/media";
 import { collectExportSfxCues, dbToLinearGain } from "./sfxAudioMath";
+import {
+  BUILTIN_BUNDLES,
+  BUILTIN_TEMPLATES,
+  mergeBundlesWithBuiltins,
+  mergeTemplatesWithBuiltins,
+} from "./builtinBundles";
+import { buildRawAutoEditTimeline } from "./rawAutoEdit";
 import type { TimelinePatch, TimelineState } from "../schemas/timeline";
 import type { GeminiVideoAnalysisPayload, VideoLocalStats } from "../schemas/videoAnalysis";
 
@@ -1582,3 +1589,282 @@ test("Step 4 collectExportSfxCues respects export bounds, mute flags, and sfxAud
   assert.equal(cues[1].params.durationMs, 1500);
   assert.equal(cues[1].linearGain, dbToLinearGain(0, 0.8));
 });
+
+test("builtin Starter Style Packs resolve all slots and allow empty-Vault matching while preferring user bundles on ties", () => {
+  assert.equal(BUILTIN_BUNDLES.length, 6);
+  assert.ok(BUILTIN_TEMPLATES.length >= 42);
+
+  const templateMap = new Map(BUILTIN_TEMPLATES.map((t) => [t.id, t]));
+  for (const tpl of BUILTIN_TEMPLATES) {
+    assert.equal(tpl.isBuiltin, true);
+  }
+
+  for (const bundle of BUILTIN_BUNDLES) {
+    assert.equal(bundle.isBuiltin, true);
+    assert.ok(bundle.slots.layoutId && templateMap.has(bundle.slots.layoutId), `missing layoutId for ${bundle.id}`);
+    assert.ok(bundle.slots.typographyId && templateMap.has(bundle.slots.typographyId), `missing typographyId for ${bundle.id}`);
+    assert.ok(bundle.slots.filterId && templateMap.has(bundle.slots.filterId), `missing filterId for ${bundle.id}`);
+    assert.ok(bundle.slots.atmosphereId && templateMap.has(bundle.slots.atmosphereId), `missing atmosphereId for ${bundle.id}`);
+    for (const id of bundle.slots.transitionIds) {
+      assert.ok(templateMap.has(id), `missing transitionId ${id}`);
+    }
+    for (const id of bundle.slots.motionIds) {
+      assert.ok(templateMap.has(id), `missing motionId ${id}`);
+    }
+    for (const id of bundle.slots.sfxIds) {
+      assert.ok(templateMap.has(id), `missing sfxId ${id}`);
+    }
+  }
+
+  // Empty user Vault still matches top Starter Packs and builds a valid starter timeline
+  const sampleRate = 8_000;
+  const totalSec = 24;
+  const durationMs = totalSec * 1_000;
+  const samples = new Float32Array(sampleRate * totalSec);
+  for (let i = 0; i < samples.length; i++) {
+    const t = i / sampleRate;
+    const pulse = t % 0.5 < 0.06 ? 0.85 : 0.12;
+    samples[i] = pulse * Math.sin(2 * Math.PI * 120 * t);
+  }
+  const songProfile = buildAudioSongProfileFromSamples("test_song.mp3", samples, sampleRate, durationMs);
+  const emptyVaultMatches = findBestBundleMatches(
+    songProfile,
+    "auto",
+    mergeBundlesWithBuiltins([]),
+    mergeTemplatesWithBuiltins([]),
+    3
+  );
+  assert.ok(emptyVaultMatches.length > 0);
+  assert.equal(emptyVaultMatches[0].bundle.isBuiltin, true);
+
+  // User bundle ties against a cloned builtin bundle must win rank 0
+  const userClone = {
+    ...BUILTIN_BUNDLES[0],
+    id: "user_clone_bundle",
+    name: "User Custom Noir",
+    isBuiltin: false,
+  };
+  const tieMatches = findBestBundleMatches(
+    songProfile,
+    "auto",
+    mergeBundlesWithBuiltins([userClone]),
+    mergeTemplatesWithBuiltins([]),
+    10
+  );
+  const cloneIdx = tieMatches.findIndex((m) => m.bundle.id === "user_clone_bundle");
+  const builtinIdx = tieMatches.findIndex((m) => m.bundle.id === BUILTIN_BUNDLES[0].id);
+  assert.ok(cloneIdx !== -1 && builtinIdx !== -1);
+  assert.ok(cloneIdx < builtinIdx);
+
+  // buildStarterTimelineFromPlan also works with merged builtins and empty user Vault
+  const plan = {
+    id: "plan_empty_vault_test",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    songTitle: cleanSongTitle(songProfile.fileName),
+    vibeOverride: "auto" as const,
+    bundleId: emptyVaultMatches[0].bundle.id,
+    bundleName: emptyVaultMatches[0].bundle.name,
+    windowStartMs: 0,
+    windowEndMs: 24_000,
+    audioProfile: songProfile,
+    blueprint: {
+      title: "Midnight Visual Blueprint",
+      styleDirection: "Editorial pacing on beat accents.",
+      colorStrategy: "Use the bundle accent hex on highlights.",
+      pacingRule: "Cut on peaks.",
+      whyStyleFits: "Matches tempo and warmth.",
+      hookPlan: "Open on dark street silhouette.",
+      cutMomentsMs: songProfile.beatMarkersMs.slice(0, 8),
+      segments: songProfile.sections.slice(0, 3).map((sec) => ({
+        startMs: sec.startMs,
+        endMs: sec.endMs,
+        role: sec.role,
+        visualConcept: "rainy neon street",
+        onScreenText: "Test line",
+        typographyStyle: "Editorial Duo",
+        transitionIn: "dissolve",
+        sfxCue: "soft whoosh",
+        energyNote: "steady pulse",
+      })),
+    },
+  };
+  const starterTimeline = buildStarterTimelineFromPlan(
+    createDefaultTimelineState(24_000),
+    plan,
+    emptyVaultMatches[0].bundle,
+    mergeTemplatesWithBuiltins([])
+  );
+  assert.ok((starterTimeline.tracks.find((t) => t.kind === "video")?.clips.length ?? 0) > 0);
+});
+
+test("buildRawAutoEditTimeline advances single 60s video sequentially across 6+ beat cuts with audioOffsetMs and locked track guard", () => {
+  const beatMarkersMs: number[] = [];
+  for (let ms = 0; ms <= 45_000; ms += 500) {
+    beatMarkersMs.push(ms);
+  }
+  const songProfile = {
+    fileName: "Midnight_Echoes.mp3",
+    durationMs: 45_000,
+    estimatedBpm: 120,
+    bpmConfidence: 0.9,
+    beatMarkersMs,
+    energyBuckets: new Array(45).fill(0.4).map((_, i) => (i >= 10 && i <= 32 ? 0.85 : 0.35)),
+    sections: [
+      { id: "sec_1", role: "intro" as const, startMs: 0, endMs: 10_000, avgEnergy: 0.35 },
+      { id: "sec_2", role: "drop" as const, startMs: 10_000, endMs: 32_000, avgEnergy: 0.85 },
+      { id: "sec_3", role: "outro" as const, startMs: 32_000, endMs: 45_000, avgEnergy: 0.35 },
+    ],
+  };
+
+  const singleLongVideo = {
+    id: "raw_vid_60s",
+    name: "NightWalk.mp4",
+    kind: "video" as const,
+    objectUrl: "blob:http://localhost:3000/raw-60s",
+    durationMs: 60_000,
+    width: 1080,
+    height: 1920,
+  };
+
+  const lockedBase = createDefaultTimelineState(15_000);
+  lockedBase.tracks = lockedBase.tracks.map((tr) =>
+    tr.id === "trk_text"
+      ? {
+          ...tr,
+          locked: true,
+          clips: [
+            {
+              id: "locked_txt",
+              trackId: "trk_text",
+              label: "Keep Me Locked",
+              startMs: 0,
+              endMs: 2_000,
+              lockedFields: [],
+              fieldSource: {},
+              params: { sampleText: "Keep Me Locked" },
+            },
+          ],
+        }
+      : tr
+  );
+
+  const res = buildRawAutoEditTimeline({
+    existingTimeline: lockedBase,
+    audioProfile: songProfile,
+    rawFiles: [singleLongVideo],
+    userBundles: [],
+    userTemplates: [],
+    windowStartMs: 10_000,
+    windowEndMs: 25_000,
+    includeOpeningTitle: true,
+  });
+
+  assert.equal(res.timeline.audioOffsetMs, 10_000);
+  assert.equal(res.timeline.durationMs, 15_000);
+
+  const videoClips = res.timeline.tracks.find((t) => t.id === "trk_video")?.clips ?? [];
+  assert.ok(videoClips.length >= 6, `expected >= 6 beat cuts, got ${videoClips.length}`);
+
+  let expectedCursor = 0;
+  for (const clip of videoClips) {
+    assert.equal(clip.rawAssetId, "raw_vid_60s");
+    assert.equal(clip.sourceStartMs, expectedCursor);
+    assert.equal(clip.params.muted, true);
+    expectedCursor += clip.endMs - clip.startMs;
+  }
+
+  // Locked text track must remain untouched
+  const textTrack = res.timeline.tracks.find((t) => t.id === "trk_text");
+  assert.equal(textTrack?.clips.length, 1);
+  assert.equal(textTrack?.clips[0].id, "locked_txt");
+});
+
+test("buildRawAutoEditTimeline no-song raw-only mode builds rhythmic cuts in 1200..2500ms, caps at 30s, and emits zero section-label text", () => {
+  const twoImages = [
+    {
+      id: "img_1",
+      name: "frame_one.jpg",
+      kind: "image" as const,
+      objectUrl: "blob:http://localhost:3000/img1",
+      durationMs: 3_000,
+      width: 1080,
+      height: 1920,
+    },
+    {
+      id: "img_2",
+      name: "frame_two.jpg",
+      kind: "image" as const,
+      objectUrl: "blob:http://localhost:3000/img2",
+      durationMs: 3_000,
+      width: 1080,
+      height: 1920,
+    },
+  ];
+
+  const shortRes = buildRawAutoEditTimeline({
+    existingTimeline: createDefaultTimelineState(15_000),
+    audioProfile: null,
+    rawFiles: twoImages,
+    userBundles: [],
+    userTemplates: [],
+  });
+
+  assert.equal(shortRes.timeline.audioOffsetMs, 0);
+  assert.equal(shortRes.timeline.durationMs, 6_000);
+  const shortVideoClips = shortRes.timeline.tracks.find((t) => t.id === "trk_video")?.clips ?? [];
+  assert.ok(shortVideoClips.length >= 3);
+  for (const clip of shortVideoClips) {
+    const dur = clip.endMs - clip.startMs;
+    assert.ok(dur >= 1_200 && dur <= 2_500, `cut duration ${dur} out of [1200, 2500]`);
+  }
+  const shortTextClips = shortRes.timeline.tracks.find((t) => t.id === "trk_text")?.clips ?? [];
+  assert.equal(shortTextClips.length, 0);
+
+  // Mixed long clips cap cleanly at 30s, and lyrics populate text without section labels
+  const manyVideos = Array.from({ length: 6 }, (_, i) => ({
+    id: `vid_${i}`,
+    name: `clip_${i}.mp4`,
+    kind: "video" as const,
+    objectUrl: `blob:http://localhost:3000/v${i}`,
+    durationMs: 12_000,
+    width: 1080,
+    height: 1920,
+  }));
+
+  const longRes = buildRawAutoEditTimeline({
+    existingTimeline: createDefaultTimelineState(15_000),
+    audioProfile: null,
+    rawFiles: manyVideos,
+    userBundles: [],
+    userTemplates: [],
+    lyricsText: "Midnight city lights\nDriving till sunrise",
+  });
+
+  assert.equal(longRes.timeline.durationMs, 30_000);
+  const longVideoClips = longRes.timeline.tracks.find((t) => t.id === "trk_video")?.clips ?? [];
+  for (const clip of longVideoClips) {
+    const dur = clip.endMs - clip.startMs;
+    assert.ok(dur >= 1_200 && dur <= 2_500, `cut duration ${dur} out of [1200, 2500]`);
+  }
+  const longTextClips = longRes.timeline.tracks.find((t) => t.id === "trk_text")?.clips ?? [];
+  assert.equal(longTextClips.length, 2);
+  for (const tc of longTextClips) {
+    const txt = String(tc.params.sampleText ?? "").toUpperCase();
+    assert.ok(!["INTRO", "DROP", "VERSE", "BUILD", "OUTRO"].includes(txt));
+  }
+
+  // Opening title option emits exactly 1 opening clip when enabled and lyrics omitted
+  const titleRes = buildRawAutoEditTimeline({
+    existingTimeline: createDefaultTimelineState(15_000),
+    audioProfile: null,
+    rawFiles: twoImages,
+    userBundles: [],
+    userTemplates: [],
+    includeOpeningTitle: true,
+    openingTitle: "AFTER HOURS",
+  });
+  const titleTextClips = titleRes.timeline.tracks.find((t) => t.id === "trk_text")?.clips ?? [];
+  assert.equal(titleTextClips.length, 1);
+  assert.equal(titleTextClips[0].params.sampleText, "AFTER HOURS");
+});
+

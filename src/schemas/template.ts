@@ -28,12 +28,15 @@ export type TemplateParamValue =
   | Record<string, unknown>
   | Array<Record<string, unknown>>;
 
+export type TemplateOrigin = "extracted" | "remixed" | "manual";
+
 export interface TemplateItem {
   id: string;
   schemaVersion: "2.0.0";
   name: string;
   category: TemplateCategory;
-  origin: "extracted" | "remixed" | "manual";
+  origin: TemplateOrigin;
+  readonly isBuiltin?: boolean;
   sourceAnalysisId?: string;
   mood: MoodVector;
   moodTags: string[];
@@ -78,6 +81,7 @@ export interface PairedBundle {
   schemaVersion: "2.0.0";
   name: string;
   namingSource: "rule_generated" | "ai_inspected" | "user_custom";
+  readonly isBuiltin?: boolean;
   description: string;
   mood: MoodVector;
   moodTags: string[]; // Always derived in pure code from mood vector

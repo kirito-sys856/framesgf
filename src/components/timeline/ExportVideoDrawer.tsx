@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, Download, Film, VolumeX, X } from "lucide-react";
 import type { TemplateItem } from "../../schemas/template.ts";
-import type { TimelineState } from "../../schemas/timeline.ts";
+import type { SessionRawMediaItem, TimelineState } from "../../schemas/timeline.ts";
 import type { PreviewBackdropMeta, SessionBgMedia } from "./TimelinePreview.tsx";
 import type { SessionSongAsset } from "./TimelineEditorView.tsx";
 import {
@@ -22,6 +22,7 @@ interface ExportVideoDrawerProps {
   songMuted?: boolean;
   backdropMeta?: PreviewBackdropMeta | null;
   bgMedia?: SessionBgMedia | null;
+  rawMediaRegistry?: Record<string, SessionRawMediaItem>;
   defaultAspectRatio: ExportAspectRatio;
   onClose: () => void;
   onPausePreview: () => void;
@@ -44,6 +45,7 @@ export function ExportVideoDrawer({
   songMuted = false,
   backdropMeta = null,
   bgMedia = null,
+  rawMediaRegistry,
   defaultAspectRatio,
   onClose,
   onPausePreview,
@@ -107,6 +109,21 @@ export function ExportVideoDrawer({
     () => collectExportSfxCues(timeline, resolvedRange.startMs, resolvedRange.endMs).length > 0,
     [timeline, resolvedRange.startMs, resolvedRange.endMs]
   );
+  const hasRawVideoClips = useMemo(
+    () =>
+      timeline.tracks.some(
+        (t) =>
+          !t.muted &&
+          t.kind === "video" &&
+          t.clips.some((c) => {
+            const rawId =
+              c.rawAssetId || (typeof c.params.rawAssetId === "string" ? c.params.rawAssetId : "");
+            if (!rawId) return false;
+            return c.params.rawKind === "video" || rawMediaRegistry?.[rawId]?.kind === "video";
+          })
+      ),
+    [timeline.tracks, rawMediaRegistry]
+  );
 
   const handleStartExport = async () => {
     if (!detectedFormat.supported || exporting) return;
@@ -135,6 +152,7 @@ export function ExportVideoDrawer({
         includeAudio: hasUnmutedSong || hasUnmutedSfx,
         backdropMeta,
         bgMedia,
+        rawMediaRegistry,
         fileBaseName:
           backdropMeta?.trackTitle?.trim() || sessionSong?.fileName || "framevault-edit",
         showTitleHud,
@@ -220,7 +238,9 @@ export function ExportVideoDrawer({
         <div className="flex items-center gap-2 rounded-md border border-[#3B321F] bg-[#1A1610] px-3 py-2 text-[11px] text-[#FCD34D]">
           <VolumeX className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           <span>
-            No song attached — export will produce a silent visual video. Attach a song in the transport bar to bake audio in.
+            {hasRawVideoClips
+              ? "Raw video clips are muted on export — attach a song in the transport bar to bake music in."
+              : "No song attached — export will produce a silent visual video. Attach a song in the transport bar to bake audio in."}
           </span>
         </div>
       )}
@@ -228,7 +248,9 @@ export function ExportVideoDrawer({
         <div className="flex items-center gap-2 rounded-md border border-[#3B321F] bg-[#1A1610] px-3 py-2 text-[11px] text-[#FCD34D]">
           <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           <span>
-            No song attached — exporting with timeline SFX cues only. Attach a song in the transport bar to mix music in.
+            {hasRawVideoClips
+              ? "No song attached (raw clip audio is muted) — exporting with timeline SFX cues only."
+              : "No song attached — exporting with timeline SFX cues only. Attach a song in the transport bar to mix music in."}
           </span>
         </div>
       )}

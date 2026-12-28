@@ -5,13 +5,21 @@ import {
   Copy,
   Download,
   Film,
+  Image as ImageIcon,
   Loader2,
   Music,
   Sparkles,
   Trash2,
   Upload,
+  Wand2,
+  X,
 } from "lucide-react";
 import { analyzeLocalAudioFile, cleanSongTitle, pickViralWindow } from "../../core/audioAnalyzer.ts";
+import {
+  BUILTIN_BUNDLES,
+  mergeBundlesWithBuiltins,
+  mergeTemplatesWithBuiltins,
+} from "../../core/builtinBundles.ts";
 import {
   buildBundleStyleDna,
   buildStarterTimelineFromPlan,
@@ -20,6 +28,7 @@ import {
   formatSongMs,
   makeDirectorPlanId,
 } from "../../core/directorTools.ts";
+import { buildRawAutoEditTimeline } from "../../core/rawAutoEdit.ts";
 import type { PreviewBackdropMeta } from "../timeline/TimelinePreview.tsx";
 import { requestDirectorPlan } from "../../services/apiClient.ts";
 import type { AnalyzeModelOption } from "../../services/apiClient.ts";
@@ -32,14 +41,24 @@ import type {
 } from "../../schemas/director.ts";
 import type { AspectRatio } from "../../schemas/common.ts";
 import type { PairedBundle, TemplateItem } from "../../schemas/template.ts";
-import type { TimelineState } from "../../schemas/timeline.ts";
+import type { SessionRawMediaItem, TimelineState } from "../../schemas/timeline.ts";
 
 interface SongDirectorViewProps {
   geminiConfigured: boolean;
+  userBundles?: PairedBundle[];
+  userTemplates?: TemplateItem[];
   bundles: PairedBundle[];
   templates: TemplateItem[];
   timeline: TimelineState;
   savedPlans: SavedDirectorPlan[];
+  rawMediaItems?: SessionRawMediaItem[];
+  rawMediaWarnings?: string[];
+  probingRawMedia?: boolean;
+  maxRawFiles?: number;
+  onAddRawMediaFiles?: (files: FileList | File[]) => Promise<void> | void;
+  onRemoveRawMediaFile?: (id: string) => void;
+  onClearRawMediaFiles?: () => void;
+  onDismissRawMediaWarnings?: () => void;
   onSavePlan: (plan: SavedDirectorPlan) => void;
   onDeletePlan: (id: string) => void;
   onLoadTimelineState: (nextState: TimelineState, options?: { preserveSong?: boolean }) => void;
@@ -87,10 +106,20 @@ function isAcceptedAudioFile(file: File): boolean {
 
 export function SongDirectorView({
   geminiConfigured,
+  userBundles,
+  userTemplates,
   bundles,
   templates,
   timeline,
   savedPlans,
+  rawMediaItems = [],
+  rawMediaWarnings = [],
+  probingRawMedia = false,
+  maxRawFiles = 20,
+  onAddRawMediaFiles,
+  onRemoveRawMediaFile,
+  onClearRawMediaFiles,
+  onDismissRawMediaWarnings,
   onSavePlan,
   onDeletePlan,
   onLoadTimelineState,
@@ -101,7 +130,9 @@ export function SongDirectorView({
   onOpenVault,
 }: SongDirectorViewProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const rawFilesInputRef = useRef<HTMLInputElement | null>(null);
   const [dragOver, setDragOver] = useState(false);
+  const [rawDragOver, setRawDragOver] = useState(false);
   const [analyzingAudio, setAnalyzingAudio] = useState(false);
   const [audioError, setAudioError] = useState<string | null>(null);
   const [audioProfile, setAudioProfile] = useState<AudioSongProfile | null>(null);
@@ -117,6 +148,7 @@ export function SongDirectorView({
   const [selectedBundleId, setSelectedBundleId] = useState<string | null>(null);
   const [lyrics, setLyrics] = useState("");
   const [creativeNote, setCreativeNote] = useState("");
+  const [includeOpeningTitle, setIncludeOpeningTitle] = useState(false);
 
   const [generating, setGenerating] = useState(false);
   const [selectedModel, setSelectedModel] = useState<AnalyzeModelOption>("gemini-3.5-flash-lite");
@@ -125,8 +157,19 @@ export function SongDirectorView({
 
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState<string | null>(null);
-  const [confirmLoadOpen, setConfirmLoadOpen] = useState(false);
+  const [confirmLoadOpen, setConfirmLoadOpen] = useState<false | "blueprint" | "raw">(false);
   const [loadedNotice, setLoadedNotice] = useState<string | null>(null);
+
+  const effectiveBundles = useMemo(() => mergeBundlesWithBuiltins(bundles), [bundles]);
+  const effectiveTemplates = useMemo(() => mergeTemplatesWithBuiltins(templates), [templates]);
+  const resolvedUserBundles = useMemo(
+    () => userBundles ?? effectiveBundles.filter((b) => !b.isBuiltin),
+    [userBundles, effectiveBundles]
+  );
+  const resolvedUserTemplates = useMemo(
+    () => userTemplates ?? effectiveTemplates.filter((t) => !t.isBuiltin),
+    [userTemplates, effectiveTemplates]
+  );
 
   const cleanedTitle = useMemo(
     () => (audioProfile ? cleanSongTitle(audioProfile.fileName) : ""),
@@ -149,18 +192,39 @@ export function SongDirectorView({
     }
   };
 
-  const topMatches = useMemo(() => {
-    if (!audioProfile || bundles.length === 0) return [];
-    return findBestBundleMatches(audioProfile, vibeOverride, bundles, templates, 3);
-  }, [audioProfile, vibeOverride, bundles, templates]);
+  const bundleOptions = useMemo(() => {
+    if (audioProfile) {
+      return findBestBundleMatches(
+        audioProfile,
+        vibeOverride,
+        effectiveBundles,
+        effectiveTemplates,
+        6
+      );
+    }
+    return effectiveBundles.map((bundle) => ({
+      bundle,
+      matchScore: null as number | null,
+      styleDna: buildBundleStyleDna(bundle, effectiveTemplates),
+    }));
+  }, [audioProfile, vibeOverride, effectiveBundles, effectiveTemplates]);
 
-  const effectiveMatch =
-    topMatches.find((m) => m.bundle.id === selectedBundleId) ?? topMatches[0] ?? null;
+  const effectiveSelection =
+    bundleOptions.find((m) => m.bundle.id === selectedBundleId) ??
+    bundleOptions.find((m) => !m.bundle.isBuiltin) ??
+    bundleOptions.find((m) => m.bundle.id === BUILTIN_BUNDLES[0].id) ??
+    bundleOptions[0] ??
+    null;
 
   const existingClipCount = useMemo(
     () => timeline.tracks.reduce((sum, t) => sum + t.clips.length, 0),
     [timeline.tracks]
   );
+  const hasRawVideos = useMemo(
+    () => rawMediaItems.some((item) => item.kind === "video"),
+    [rawMediaItems]
+  );
+  const canAutoEditRaw = Boolean(audioProfile) || rawMediaItems.length > 0;
 
   const handleAudioFile = async (file: File | undefined) => {
     if (!file) return;
@@ -187,7 +251,7 @@ export function SongDirectorView({
   };
 
   const handleGenerate = async () => {
-    if (!audioProfile || !effectiveMatch) return;
+    if (!audioProfile || !effectiveSelection) return;
     setPlanError(null);
     setLoadedNotice(null);
     setGenerating(true);
@@ -199,7 +263,7 @@ export function SongDirectorView({
     try {
       const blueprint = await requestDirectorPlan({
         audioProfile,
-        bundleStyleDna: effectiveMatch.styleDna,
+        bundleStyleDna: effectiveSelection.styleDna,
         vibeOverride,
         model: selectedModel,
         lyrics: lyrics.trim() || undefined,
@@ -215,8 +279,8 @@ export function SongDirectorView({
         createdAt: new Date().toISOString(),
         songTitle: titleClean,
         vibeOverride,
-        bundleId: effectiveMatch.bundle.id,
-        bundleName: effectiveMatch.bundle.name,
+        bundleId: effectiveSelection.bundle.id,
+        bundleName: effectiveSelection.bundle.name,
         targetAspectRatio,
         targetDurationMs: safeWinEnd - safeWinStart,
         windowStartMs: safeWinStart,
@@ -269,9 +333,14 @@ export function SongDirectorView({
 
   const commitLoadToTimeline = () => {
     if (!activePlan) return;
-    const bundle = bundles.find((b) => b.id === activePlan.bundleId);
-    const dna = bundle ? buildBundleStyleDna(bundle, templates) : null;
-    const nextState = buildStarterTimelineFromPlan(timeline, activePlan, bundle, templates);
+    const bundle = effectiveBundles.find((b) => b.id === activePlan.bundleId);
+    const dna = bundle ? buildBundleStyleDna(bundle, effectiveTemplates) : null;
+    const nextState = buildStarterTimelineFromPlan(
+      timeline,
+      activePlan,
+      bundle,
+      effectiveTemplates
+    );
     const fullDurationMs = Math.max(2_000, Math.round(activePlan.audioProfile.durationMs));
     const rawWinStart =
       typeof activePlan.windowStartMs === "number" && Number.isFinite(activePlan.windowStartMs)
@@ -304,12 +373,61 @@ export function SongDirectorView({
     );
   };
 
+  const commitRawAutoEdit = () => {
+    if (!canAutoEditRaw) return;
+    const result = buildRawAutoEditTimeline({
+      existingTimeline: timeline,
+      audioProfile,
+      rawFiles: rawMediaItems,
+      userBundles: resolvedUserBundles,
+      userTemplates: resolvedUserTemplates,
+      vibeOverride,
+      targetDuration,
+      preferredBundleId: effectiveSelection?.bundle.id ?? null,
+      lyricsText: lyrics,
+      includeOpeningTitle,
+      openingTitle: cleanedTitle || undefined,
+      windowStartMs: audioProfile ? windowStartMs : undefined,
+      windowEndMs: audioProfile ? windowEndMs : undefined,
+    });
+
+    onLoadTimelineState(result.timeline, { preserveSong: true });
+    onSetAspectRatio?.(targetAspectRatio);
+    onSetBackdropMeta({
+      paletteHex: result.styleDna.paletteHex,
+      moodTags: result.styleDna.moodTags,
+      filterLabel: result.styleDna.filterLabel,
+      beatMarkersMs: result.shiftedBeatsMs,
+      trackTitle: audioProfile ? cleanedTitle : result.bundle.name,
+    });
+    setConfirmLoadOpen(false);
+    const sourceDesc =
+      rawMediaItems.length > 0
+        ? `${rawMediaItems.length} raw file${rawMediaItems.length === 1 ? "" : "s"}`
+        : "atmospheric backdrop";
+    const audioDesc = audioProfile
+      ? `synced to ${formatSongMs(result.windowStartMs)}–${formatSongMs(result.windowEndMs)}`
+      : "no-song rhythm";
+    setLoadedNotice(
+      `Auto-edited ${result.videoCutCount} cuts (${formatSongMs(result.durationMs)}, ${audioDesc}) with "${result.bundle.name}" using ${sourceDesc}.`
+    );
+  };
+
   const handleRequestLoadTimeline = () => {
     if (!activePlan) return;
     if (existingClipCount > 0) {
-      setConfirmLoadOpen(true);
+      setConfirmLoadOpen("blueprint");
     } else {
       commitLoadToTimeline();
+    }
+  };
+
+  const handleRequestRawAutoEdit = () => {
+    if (!canAutoEditRaw) return;
+    if (existingClipCount > 0) {
+      setConfirmLoadOpen("raw");
+    } else {
+      commitRawAutoEdit();
     }
   };
 
@@ -319,11 +437,11 @@ export function SongDirectorView({
         <div>
           <h1 className="text-3xl font-semibold tracking-tight text-[#EEF1F5]">Song Director</h1>
           <p className="mt-2 max-w-2xl text-sm leading-relaxed text-[#9AA4B2]">
-            Analyze a local track purely in your browser (zero audio uploads), rank your saved Vault Bundles against its tempo and energy, and generate a beat-snapped Video Director Blueprint on click.
+            Analyze a local track or drop raw clips purely in your browser (zero audio uploads), pair a Vault or Starter Style Pack, and build a beat-snapped Timeline or AI Director Blueprint.
           </p>
         </div>
         <div className="shrink-0 text-xs text-[#6C7684] tabular-nums">
-          {savedPlans.length} saved plan{savedPlans.length === 1 ? "" : "s"} · {bundles.length} bundle{bundles.length === 1 ? "" : "s"}
+          {savedPlans.length} saved plan{savedPlans.length === 1 ? "" : "s"} · {resolvedUserBundles.length} vault + {BUILTIN_BUNDLES.length} starter packs
         </div>
       </div>
 
@@ -592,92 +710,240 @@ export function SongDirectorView({
                 </div>
               </div>
             )}
+            {/* Drop Raw Clips / Photos (optional multi-file local pool) */}
+            <div className="space-y-2.5 border-t border-[#1E242D] pt-4">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[#EEF1F5]">
+                  Drop Raw Clips / Photos <span className="font-normal text-[#6C7684]">(optional)</span>
+                </span>
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-[10px] text-[#9AA4B2] tabular-nums">
+                    {rawMediaItems.length} / {maxRawFiles}
+                  </span>
+                  {rawMediaItems.length > 0 && onClearRawMediaFiles && (
+                    <button
+                      type="button"
+                      onClick={onClearRawMediaFiles}
+                      className="text-[11px] text-[#9AA4B2] hover:text-[#FCA5A5]"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setRawDragOver(true);
+                }}
+                onDragLeave={() => setRawDragOver(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setRawDragOver(false);
+                  if (e.dataTransfer.files?.length && onAddRawMediaFiles) {
+                    void onAddRawMediaFiles(e.dataTransfer.files);
+                  }
+                }}
+                className={`rounded-md border border-dashed px-3.5 py-3 text-center transition-colors ${
+                  rawDragOver
+                    ? "border-[#E5A93C] bg-[#1A150D]"
+                    : "border-[#313A47] bg-[#0B0D10] hover:border-[#4A5568]"
+                }`}
+              >
+                <input
+                  ref={rawFilesInputRef}
+                  type="file"
+                  multiple
+                  accept="video/*,image/*,.mp4,.mov,.webm,.m4v,.jpg,.jpeg,.png,.webp,.gif"
+                  className="sr-only"
+                  id="song-director-raw-files"
+                  onChange={(e) => {
+                    if (e.target.files?.length && onAddRawMediaFiles) {
+                      void onAddRawMediaFiles(e.target.files);
+                    }
+                    e.target.value = "";
+                  }}
+                />
+                <p className="text-[11px] text-[#9AA4B2]">
+                  Drop up to {maxRawFiles} local videos or photos — or{" "}
+                  <label
+                    htmlFor="song-director-raw-files"
+                    className="cursor-pointer font-medium text-[#E5A93C] underline hover:text-[#F5D28B]"
+                  >
+                    {probingRawMedia ? "Probing clips…" : "browse files"}
+                  </label>
+                </p>
+              </div>
+
+              {rawMediaWarnings.length > 0 && (
+                <div
+                  role="alert"
+                  className="flex items-start justify-between gap-2 rounded-md border border-[#4B381B] bg-[#1A150D] px-3 py-2 text-[11px] text-[#FCD34D]"
+                >
+                  <div className="space-y-0.5">
+                    {rawMediaWarnings.map((w, idx) => (
+                      <p key={idx}>{w}</p>
+                    ))}
+                  </div>
+                  {onDismissRawMediaWarnings && (
+                    <button
+                      type="button"
+                      onClick={onDismissRawMediaWarnings}
+                      aria-label="Dismiss raw file warning"
+                      className="shrink-0 text-[#FCD34D]/80 hover:text-[#FDE68A]"
+                    >
+                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {rawMediaItems.length > 0 && (
+                <div className="max-h-36 space-y-1 overflow-y-auto pr-0.5">
+                  {rawMediaItems.map((item) => (
+                    <div
+                      key={item.id}
+                      className="flex items-center justify-between gap-2 rounded border border-[#1E242D] bg-[#0B0D10] px-2.5 py-1.5 text-[11px]"
+                    >
+                      <div className="flex min-w-0 items-center gap-2">
+                        {item.kind === "video" ? (
+                          <Film className="h-3 w-3 shrink-0 text-[#E5A93C]" aria-hidden="true" />
+                        ) : (
+                          <ImageIcon className="h-3 w-3 shrink-0 text-[#34D399]" aria-hidden="true" />
+                        )}
+                        <span className="truncate text-[#EEF1F5]">{item.name}</span>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2 font-mono text-[10px] text-[#6C7684] tabular-nums">
+                        <span>
+                          {item.width}×{item.height}
+                          {item.kind === "video" ? ` · ${(item.durationMs / 1000).toFixed(1)}s` : ""}
+                        </span>
+                        {onRemoveRawMediaFile && (
+                          <button
+                            type="button"
+                            onClick={() => onRemoveRawMediaFile(item.id)}
+                            aria-label={`Remove ${item.name}`}
+                            className="text-[#6C7684] hover:text-[#FCA5A5]"
+                          >
+                            <X className="h-3 w-3" aria-hidden="true" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {hasRawVideos && (
+                <p className="text-[10px] text-[#6C7684]">
+                  Raw video clips are muted automatically on preview &amp; export so beat cuts stay glitch-free.
+                </p>
+              )}
+            </div>
           </section>
 
-          {/* 2. Vibe Override & Style Bundle Matcher */}
+          {/* 2. Vibe Override & Style Bundle / Starter Pack Selector */}
           <section className="space-y-4 rounded-lg border border-[#242B35] bg-[#12161B] p-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold text-[#EEF1F5]">2. Match Vault Style Bundle</h2>
-              <label className="sr-only" htmlFor="director-vibe-select">
-                Vibe Override
-              </label>
-              <select
-                id="director-vibe-select"
-                value={vibeOverride}
-                onChange={(e) => setVibeOverride(e.target.value as VibeOverride)}
-                className="rounded-md border border-[#2A3340] bg-[#0B0D10] px-2.5 py-1 text-xs text-[#EEF1F5] focus:border-[#E5A93C] focus:outline-none"
-              >
-                {VIBE_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-semibold text-[#EEF1F5]">2. Style Bundle</h2>
+                {resolvedUserBundles.length === 0 && (
+                  <button
+                    type="button"
+                    onClick={onOpenVault}
+                    className="text-[11px] text-[#9AA4B2] underline hover:text-[#E5A93C]"
+                  >
+                    Vault empty · using Starter Packs
+                  </button>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                {!audioProfile && (
+                  <select
+                    aria-label="Target aspect ratio"
+                    value={targetAspectRatio}
+                    onChange={(e) => setTargetAspectRatio(e.target.value as AspectRatio)}
+                    className="rounded-md border border-[#2A3340] bg-[#0B0D10] px-2 py-1 font-mono text-xs text-[#EEF1F5] focus:border-[#E5A93C] focus:outline-none"
+                  >
+                    {ASPECT_RATIO_OPTIONS.map((ar) => (
+                      <option key={ar} value={ar}>
+                        {ar}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <label className="sr-only" htmlFor="director-vibe-select">
+                  Vibe Override
+                </label>
+                <select
+                  id="director-vibe-select"
+                  value={vibeOverride}
+                  onChange={(e) => setVibeOverride(e.target.value as VibeOverride)}
+                  className="rounded-md border border-[#2A3340] bg-[#0B0D10] px-2.5 py-1 text-xs text-[#EEF1F5] focus:border-[#E5A93C] focus:outline-none"
+                >
+                  {VIBE_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
 
-            {bundles.length === 0 ? (
-              <div className="rounded-md border border-[#242B35] bg-[#0B0D10] p-4 text-xs text-[#9AA4B2]">
-                <p>No saved Vault Bundles yet. Analyze a reference video or save a bundle in the Vault to direct your edit style.</p>
-                <button
-                  type="button"
-                  onClick={onOpenVault}
-                  className="mt-2.5 inline-flex items-center rounded-md border border-[#4B381B] bg-[#1A150D] px-3 py-1.5 font-medium text-[#F5D28B] hover:border-[#E5A93C]"
-                >
-                  Open Template Vault
-                </button>
-              </div>
-            ) : !audioProfile ? (
-              <p className="rounded-md border border-[#1E242D] bg-[#0B0D10] px-3.5 py-3 text-xs text-[#6C7684]">
-                Upload a local song above to rank your Top 3 matching Vault Bundles by tempo, energy, and mood.
-              </p>
-            ) : (
-              <div className="space-y-2.5">
-                {topMatches.map((match) => {
-                  const selected = effectiveMatch?.bundle.id === match.bundle.id;
-                  return (
-                    <button
-                      key={match.bundle.id}
-                      type="button"
-                      onClick={() => setSelectedBundleId(match.bundle.id)}
-                      className={`w-full rounded-md border p-3 text-left transition-colors ${
-                        selected
-                          ? "border-[#E5A93C] bg-[#1A150D]"
-                          : "border-[#242B35] bg-[#0B0D10] hover:border-[#3A4352]"
-                      }`}
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <p className="truncate text-xs font-semibold text-[#EEF1F5]">
-                            {match.bundle.name}
-                          </p>
-                          <p className="mt-0.5 truncate text-[11px] text-[#9AA4B2]">
-                            {match.styleDna.typographyStyle}
-                          </p>
-                        </div>
-                        <span className="shrink-0 font-mono text-xs font-semibold text-[#34D399] tabular-nums">
-                          {match.matchScore}% match
+            <div className="max-h-72 space-y-2 overflow-y-auto pr-0.5">
+              {bundleOptions.map((match) => {
+                const selected = effectiveSelection?.bundle.id === match.bundle.id;
+                return (
+                  <button
+                    key={match.bundle.id}
+                    type="button"
+                    onClick={() => setSelectedBundleId(match.bundle.id)}
+                    className={`w-full rounded-md border p-3 text-left transition-colors ${
+                      selected
+                        ? "border-[#E5A93C] bg-[#1A150D]"
+                        : "border-[#242B35] bg-[#0B0D10] hover:border-[#3A4352]"
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="truncate text-xs font-semibold text-[#EEF1F5]">
+                          {match.bundle.name}
+                        </p>
+                        <p className="mt-0.5 truncate text-[11px] text-[#9AA4B2]">
+                          {match.styleDna.typographyStyle}
+                        </p>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2 font-mono text-[11px] tabular-nums">
+                        {match.bundle.isBuiltin && (
+                          <span className="text-[10px] text-[#9AA4B2]">Starter</span>
+                        )}
+                        {match.matchScore !== null && (
+                          <span className="font-semibold text-[#34D399]">
+                            {match.matchScore}% match
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    {match.styleDna.paletteHex.length > 0 && (
+                      <div className="mt-2 flex items-center gap-1.5">
+                        {match.styleDna.paletteHex.slice(0, 5).map((hex) => (
+                          <span
+                            key={hex}
+                            title={hex}
+                            style={{ backgroundColor: hex }}
+                            className="h-3.5 w-3.5 rounded-sm border border-white/15"
+                          />
+                        ))}
+                        <span className="ml-1 font-mono text-[10px] text-[#6C7684]">
+                          {match.styleDna.filterLabel}
                         </span>
                       </div>
-                      {match.styleDna.paletteHex.length > 0 && (
-                        <div className="mt-2 flex items-center gap-1.5">
-                          {match.styleDna.paletteHex.slice(0, 5).map((hex) => (
-                            <span
-                              key={hex}
-                              title={hex}
-                              style={{ backgroundColor: hex }}
-                              className="h-3.5 w-3.5 rounded-sm border border-white/15"
-                            />
-                          ))}
-                          <span className="ml-1 font-mono text-[10px] text-[#6C7684]">
-                            {match.styleDna.filterLabel}
-                          </span>
-                        </div>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
+                    )}
+                  </button>
+                );
+              })}
+            </div>
           </section>
 
           {/* 3. Optional Lyrics & Creative Note */}
@@ -719,6 +985,16 @@ export function SongDirectorView({
               />
             </div>
 
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-[#CBD5E1]">
+              <input
+                type="checkbox"
+                checked={includeOpeningTitle}
+                onChange={(e) => setIncludeOpeningTitle(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-[#2A3340] bg-[#0B0D10] accent-[#E5A93C]"
+              />
+              <span>Include opening title on Raw Auto-Edit</span>
+            </label>
+
             {planError && (
               <div
                 role="alert"
@@ -728,7 +1004,7 @@ export function SongDirectorView({
                   <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                   {planError}
                 </span>
-                {geminiConfigured && audioProfile && effectiveMatch && !generating && (
+                {geminiConfigured && audioProfile && effectiveSelection && !generating && (
                   <button
                     type="button"
                     onClick={() => void handleGenerate()}
@@ -741,6 +1017,16 @@ export function SongDirectorView({
             )}
 
             <div className="space-y-2.5 pt-1">
+              <button
+                type="button"
+                disabled={!canAutoEditRaw || probingRawMedia}
+                onClick={handleRequestRawAutoEdit}
+                className="inline-flex w-full items-center justify-center gap-2 rounded-md bg-[#E5A93C] px-4 py-2.5 text-xs font-semibold text-[#0B0D10] hover:bg-[#F0B84E] disabled:cursor-not-allowed disabled:bg-[#2A3340] disabled:text-[#6C7684]"
+              >
+                <Wand2 className="h-3.5 w-3.5" aria-hidden="true" />
+                Auto-Edit from Raw Files (0 API calls)
+              </button>
+
               <div
                 role="radiogroup"
                 aria-label="Director model"
@@ -776,9 +1062,9 @@ export function SongDirectorView({
 
               <button
                 type="button"
-                disabled={!geminiConfigured || !audioProfile || !effectiveMatch || generating}
+                disabled={!geminiConfigured || !audioProfile || !effectiveSelection || generating}
                 onClick={() => void handleGenerate()}
-                className="inline-flex w-full items-center justify-center gap-2 rounded-md bg-[#E5A93C] px-4 py-2.5 text-xs font-semibold text-[#0B0D10] hover:bg-[#F0B84E] disabled:cursor-not-allowed disabled:bg-[#2A3340] disabled:text-[#6C7684]"
+                className="inline-flex w-full items-center justify-center gap-2 rounded-md border border-[#4B381B] bg-[#1A150D] px-4 py-2 text-xs font-semibold text-[#F5D28B] hover:border-[#E5A93C] disabled:cursor-not-allowed disabled:border-[#242B35] disabled:bg-[#12161B] disabled:text-[#6C7684]"
               >
                 {generating ? (
                   <>
@@ -788,7 +1074,7 @@ export function SongDirectorView({
                 ) : (
                   <>
                     <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-                    Generate Director Blueprint
+                    Generate AI Director Blueprint
                   </>
                 )}
               </button>
@@ -840,10 +1126,10 @@ export function SongDirectorView({
               )}
             </div>
 
-            {confirmLoadOpen && activePlan && (
+            {confirmLoadOpen && (
               <div
                 role="alertdialog"
-                aria-label="Confirm loading plan to timeline"
+                aria-label="Confirm loading edit to timeline"
                 className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[#4B381B] bg-[#1A150D] px-3.5 py-3 text-xs text-[#F5D28B]"
               >
                 <span>
@@ -859,7 +1145,13 @@ export function SongDirectorView({
                   </button>
                   <button
                     type="button"
-                    onClick={commitLoadToTimeline}
+                    onClick={() => {
+                      if (confirmLoadOpen === "raw") {
+                        commitRawAutoEdit();
+                      } else {
+                        commitLoadToTimeline();
+                      }
+                    }}
                     className="rounded bg-[#E5A93C] px-2.5 py-1 font-semibold text-[#0B0D10] hover:bg-[#F0B84E]"
                   >
                     Replace Unlocked Tracks
