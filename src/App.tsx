@@ -1,16 +1,26 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Download, AlertTriangle } from "lucide-react";
 import type { PairedBundle, TemplateItem } from "./schemas/template.ts";
 import type { TimelinePatch, TimelineState } from "./schemas/timeline.ts";
 import type { ResolvedAudioAsset, VideoAnalysis } from "./schemas/videoAnalysis.ts";
-import { applyTimelinePatch, undoTimelinePatch } from "./core/patchEngine.ts";
+import type { EditingSkillCard, SwipeEntry } from "./schemas/growth.ts";
+import type { SavedDirectorPlan } from "./schemas/director.ts";
+import type { StockMediaAsset } from "./schemas/media.ts";
+import { buildProxiedMediaUrl, stockMediaToClipParams } from "./schemas/media.ts";
+import { DEFAULT_TRACK_IDS, applyTimelinePatch, undoTimelinePatch } from "./core/patchEngine.ts";
 import { sfxEngine } from "./audio/sfxEngine.ts";
 import { mergeVaultData, parseVaultImport, serializeVaultExport } from "./core/vaultIO.ts";
 import { fetchHealthStatus } from "./services/apiClient.ts";
 import {
   STORAGE_WARN_BYTES,
+  loadDirectorPlans,
+  loadEditingSkills,
+  loadSwipeEntries,
   loadTimelineState,
   loadVaultState,
+  saveDirectorPlans,
+  saveEditingSkills,
+  saveSwipeEntries,
   saveTimelineState,
   saveVaultState,
 } from "./services/storage.ts";
@@ -19,8 +29,12 @@ import { VideoAnalyzerView } from "./components/analyzer/VideoAnalyzerView.tsx";
 import { TemplateVaultView } from "./components/vault/TemplateVaultView.tsx";
 import { BundlesView } from "./components/vault/BundlesView.tsx";
 import { TimelineEditorView } from "./components/timeline/TimelineEditorView.tsx";
+import type { SessionSongAsset } from "./components/timeline/TimelineEditorView.tsx";
+import type { PreviewBackdropMeta, SessionBgMedia } from "./components/timeline/TimelinePreview.tsx";
+import { UploadDeskView } from "./components/uploadDesk/UploadDeskView.tsx";
+import { SongDirectorView } from "./components/director/SongDirectorView.tsx";
 
-type ActiveTab = "analyze" | "vault" | "bundles" | "timeline";
+type ActiveTab = "analyze" | "vault" | "bundles" | "timeline" | "director" | "upload-desk";
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>("analyze");
@@ -30,14 +44,49 @@ export default function App() {
   const [templates, setTemplates] = useState<TemplateItem[]>(() => loadVaultState().templates);
   const [bundles, setBundles] = useState<PairedBundle[]>(() => loadVaultState().bundles);
   const [analyses, setAnalyses] = useState<VideoAnalysis[]>(() => loadVaultState().analyses);
+  const [editingSkills, setEditingSkills] = useState<EditingSkillCard[]>(() => loadEditingSkills());
+  const [swipeEntries, setSwipeEntries] = useState<SwipeEntry[]>(() => loadSwipeEntries());
+  const [directorPlans, setDirectorPlans] = useState<SavedDirectorPlan[]>(() => loadDirectorPlans());
 
   const [timeline, setTimeline] = useState<TimelineState>(() => loadTimelineState());
   const [undoStack, setUndoStack] = useState<TimelinePatch[]>([]);
   const [redoStack, setRedoStack] = useState<TimelinePatch[]>([]);
-  const [storageWarning, setStorageWarning] = useState<{
-    kind: "warn" | "quota";
-    message: string;
-  } | null>(null);
+
+  // Session-only media blob URLs (never saved to localStorage; always revoked on swap/reset/unmount)
+  const [sessionSong, setSessionSong] = useState<SessionSongAsset | null>(null);
+  const [songMuted, setSongMuted] = useState(false);
+  const [backdropMeta, setBackdropMeta] = useState<PreviewBackdropMeta | null>(null);
+  const [bgMedia, setBgMedia] = useState<SessionBgMedia | null>(null);
+  const sessionSongUrlRef = useRef<string | null>(null);
+  const bgMediaUrlRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    sessionSongUrlRef.current = sessionSong?.objectUrl ?? null;
+  }, [sessionSong]);
+
+  useEffect(() => {
+    bgMediaUrlRef.current = bgMedia?.objectUrl ?? null;
+  }, [bgMedia]);
+
+  useEffect(() => {
+    return () => {
+      if (sessionSongUrlRef.current?.startsWith("blob:")) {
+        URL.revokeObjectURL(sessionSongUrlRef.current);
+      }
+      if (bgMediaUrlRef.current?.startsWith("blob:")) {
+        URL.revokeObjectURL(bgMediaUrlRef.current);
+      }
+    };
+  }, []);
+
+  const [storageWarnings, setStorageWarnings] = useState<
+    Partial<
+      Record<
+        "vault" | "timeline" | "skills" | "swipe" | "plans",
+        { kind: "warn" | "quota"; message: string }
+      >
+    >
+  >({});
   const [storageApproxBytes, setStorageApproxBytes] = useState<number>(0);
 
   useEffect(() => {
@@ -49,34 +98,114 @@ export default function App() {
   useEffect(() => {
     const res = saveVaultState({ templates, bundles, analyses });
     setStorageApproxBytes(res.approxBytes);
-    if (!res.ok) {
-      setStorageWarning({
-        kind: "quota",
-        message: res.error ?? "Browser storage is full. Export your Vault JSON immediately.",
-      });
-    } else if (res.approxBytes >= STORAGE_WARN_BYTES) {
-      const mb = (res.approxBytes / 1_000_000).toFixed(1);
-      setStorageWarning({
-        kind: "warn",
-        message: `Local browser storage is getting full (~${mb} MB used). Export a Vault JSON backup soon and prune unused analyses.`,
-      });
-    } else {
-      setStorageWarning((prev) => (prev?.kind === "warn" ? null : prev?.kind === "quota" ? null : prev));
-    }
+    setStorageWarnings((prev) => {
+      const next = { ...prev };
+      if (!res.ok) {
+        next.vault = {
+          kind: "quota",
+          message: res.error ?? "Browser storage is full. Export your Vault JSON immediately.",
+        };
+      } else if (res.approxBytes >= STORAGE_WARN_BYTES) {
+        const mb = (res.approxBytes / 1_000_000).toFixed(1);
+        next.vault = {
+          kind: "warn",
+          message: `Local browser storage is getting full (~${mb} MB used). Export a Vault JSON backup soon and prune unused analyses.`,
+        };
+      } else {
+        delete next.vault;
+      }
+      return next;
+    });
   }, [templates, bundles, analyses]);
 
   useEffect(() => {
     const res = saveTimelineState(timeline);
-    if (!res.ok) {
-      setStorageWarning({
-        kind: "quota",
-        message: res.error ?? "Browser storage is full while saving timeline. Export your Vault JSON immediately.",
-      });
-    }
+    setStorageWarnings((prev) => {
+      const next = { ...prev };
+      if (!res.ok) {
+        next.timeline = {
+          kind: "quota",
+          message: res.error ?? "Browser storage is full while saving timeline. Export your Vault JSON immediately.",
+        };
+      } else {
+        delete next.timeline;
+      }
+      return next;
+    });
   }, [timeline]);
 
+  useEffect(() => {
+    const res = saveEditingSkills(editingSkills);
+    setStorageWarnings((prev) => {
+      const next = { ...prev };
+      if (!res.ok) {
+        next.skills = {
+          kind: "quota",
+          message: res.error ?? "Browser storage is full while saving Editing Skills. Export your Vault JSON immediately.",
+        };
+      } else {
+        delete next.skills;
+      }
+      return next;
+    });
+  }, [editingSkills]);
+
+  useEffect(() => {
+    const res = saveSwipeEntries(swipeEntries);
+    setStorageWarnings((prev) => {
+      const next = { ...prev };
+      if (!res.ok) {
+        next.swipe = {
+          kind: "quota",
+          message: res.error ?? "Browser storage is full while saving Swipe File entries. Export your Vault JSON immediately.",
+        };
+      } else {
+        delete next.swipe;
+      }
+      return next;
+    });
+  }, [swipeEntries]);
+
+  useEffect(() => {
+    const res = saveDirectorPlans(directorPlans);
+    setStorageWarnings((prev) => {
+      const next = { ...prev };
+      if (!res.ok) {
+        next.plans = {
+          kind: "quota",
+          message:
+            res.error ??
+            "Browser storage is full while saving Director Plans. Export your Vault JSON immediately.",
+        };
+      } else {
+        delete next.plans;
+      }
+      return next;
+    });
+  }, [directorPlans]);
+
+  const activeStorageWarnings = Object.values(storageWarnings).filter(
+    (w): w is { kind: "warn" | "quota"; message: string } => Boolean(w)
+  );
+  const storageQuotaExceeded = activeStorageWarnings.some((w) => w.kind === "quota");
+  const storageBannerKind: "warn" | "quota" | null =
+    activeStorageWarnings.length === 0 ? null : storageQuotaExceeded ? "quota" : "warn";
+  const storageBannerMessage = storageBannerKind
+    ? activeStorageWarnings
+        .filter((w) => w.kind === storageBannerKind)
+        .map((w) => w.message)
+        .join(" ")
+    : "";
+
   const handleExportVault = () => {
-    const json = serializeVaultExport(templates, bundles, analyses);
+    const json = serializeVaultExport(
+      templates,
+      bundles,
+      analyses,
+      editingSkills,
+      swipeEntries,
+      directorPlans
+    );
     const blob = new Blob([json], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -91,10 +220,21 @@ export default function App() {
   ): { ok: true; summary: string } | { ok: false; error: string } => {
     const parsed = parseVaultImport(text);
     if (!parsed.ok) return parsed;
-    const merged = mergeVaultData(templates, bundles, analyses, parsed.payload);
+    const merged = mergeVaultData(
+      templates,
+      bundles,
+      analyses,
+      parsed.payload,
+      editingSkills,
+      swipeEntries,
+      directorPlans
+    );
     setTemplates(merged.templates);
     setBundles(merged.bundles);
     setAnalyses(merged.analyses);
+    setEditingSkills(merged.editingSkills);
+    setSwipeEntries(merged.swipeEntries);
+    setDirectorPlans(merged.directorPlans);
     const parts = [
       `${merged.addedTemplates} new template(s)`,
       `${merged.addedBundles} new bundle(s)`,
@@ -103,6 +243,9 @@ export default function App() {
     if (merged.skippedLockedTemplates > 0) {
       parts.push(`${merged.skippedLockedTemplates} locked kept unchanged`);
     }
+    if (merged.addedSkills > 0) parts.push(`${merged.addedSkills} skill(s)`);
+    if (merged.addedSwipe > 0) parts.push(`${merged.addedSwipe} swipe card(s)`);
+    if (merged.addedPlans > 0) parts.push(`${merged.addedPlans} director plan(s)`);
     return {
       ok: true,
       summary: `Imported ${parts.join(" · ")}.`,
@@ -326,18 +469,162 @@ export default function App() {
     }));
   }, []);
 
+  const handleAttachSongFile = useCallback((file: File) => {
+    const nextUrl = URL.createObjectURL(file);
+    setSessionSong((prev) => {
+      if (prev?.objectUrl?.startsWith("blob:")) {
+        URL.revokeObjectURL(prev.objectUrl);
+      }
+      return { fileName: file.name, objectUrl: nextUrl };
+    });
+    setSongMuted(false);
+  }, []);
+
+  const handleClearSong = useCallback(() => {
+    setSessionSong((prev) => {
+      if (prev?.objectUrl?.startsWith("blob:")) {
+        URL.revokeObjectURL(prev.objectUrl);
+      }
+      return null;
+    });
+  }, []);
+
+  const handleAttachBgMedia = useCallback((file: File) => {
+    const kind: "image" | "video" = file.type.startsWith("video/") ? "video" : "image";
+    const nextUrl = URL.createObjectURL(file);
+    setBgMedia((prev) => {
+      if (prev?.objectUrl?.startsWith("blob:")) {
+        URL.revokeObjectURL(prev.objectUrl);
+      }
+      return { fileName: file.name, objectUrl: nextUrl, kind };
+    });
+  }, []);
+
+  const handleClearBgMedia = useCallback(() => {
+    setBgMedia((prev) => {
+      if (prev?.objectUrl?.startsWith("blob:")) {
+        URL.revokeObjectURL(prev.objectUrl);
+      }
+      return null;
+    });
+  }, []);
+
+  const handleSetRemoteBgMedia = useCallback((asset: StockMediaAsset) => {
+    const proxied = buildProxiedMediaUrl(asset.mediaUrl);
+    setBgMedia((prev) => {
+      if (prev?.objectUrl?.startsWith("blob:")) {
+        URL.revokeObjectURL(prev.objectUrl);
+      }
+      return {
+        fileName: `${asset.title} (${asset.provider})`,
+        objectUrl: proxied,
+        kind: asset.type,
+      };
+    });
+  }, []);
+
+  const handleSetClipStockMedia = useCallback((clipId: string, asset: StockMediaAsset) => {
+    const mediaParams = stockMediaToClipParams(asset);
+    setTimeline((prev) => ({
+      ...prev,
+      revision: prev.revision + 1,
+      tracks: prev.tracks.map((t) => {
+        if (t.locked) return t;
+        return {
+          ...t,
+          clips: t.clips.map((c) => {
+            if (c.id !== clipId) return c;
+            return {
+              ...c,
+              params: { ...c.params, ...mediaParams },
+              fieldSource: { ...c.fieldSource, stockMediaId: "user" },
+            };
+          }),
+        };
+      }),
+    }));
+  }, []);
+
+  const handleApplyAutoFillStockMedia = useCallback(
+    (assignments: Array<{ clipId: string; asset: StockMediaAsset }>) => {
+      if (assignments.length === 0) return;
+      const byClipId = new Map(assignments.map((a) => [a.clipId, stockMediaToClipParams(a.asset)]));
+      setTimeline((prev) => ({
+        ...prev,
+        revision: prev.revision + 1,
+        tracks: prev.tracks.map((t) => {
+          if (t.locked) return t;
+          return {
+            ...t,
+            clips: t.clips.map((c) => {
+              const nextParams = byClipId.get(c.id);
+              if (!nextParams) return c;
+              return {
+                ...c,
+                params: { ...c.params, ...nextParams },
+                fieldSource: { ...c.fieldSource, stockMediaId: "user" },
+              };
+            }),
+          };
+        }),
+      }));
+    },
+    []
+  );
+
+  const handleAddStockVideoClip = useCallback((asset: StockMediaAsset, startMs: number) => {
+    const mediaParams = stockMediaToClipParams(asset);
+    setTimeline((prev) => {
+      const clipDur = Math.max(
+        2_000,
+        Math.min(8_000, asset.durationSec ? Math.round(asset.durationSec * 1000) : 4_000)
+      );
+      const safeStart = Math.max(0, Math.min(Math.max(0, prev.durationMs - 500), Math.round(startMs)));
+      const safeEnd = Math.min(prev.durationMs, safeStart + clipDur);
+      const newClipId = `stock_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      return {
+        ...prev,
+        revision: prev.revision + 1,
+        tracks: prev.tracks.map((t) => {
+          if (t.id !== DEFAULT_TRACK_IDS.video || t.locked) return t;
+          return {
+            ...t,
+            clips: [
+              ...t.clips,
+              {
+                id: newClipId,
+                trackId: t.id,
+                label: asset.title.slice(0, 36),
+                startMs: safeStart,
+                endMs: Math.max(safeStart + 500, safeEnd),
+                lockedFields: [],
+                fieldSource: { stockMediaId: "user" },
+                params: mediaParams,
+              },
+            ],
+          };
+        }),
+      };
+    });
+  }, []);
+
   const handleResetTimeline = useCallback(
-    (nextState: TimelineState) => {
+    (nextState: TimelineState, options?: { preserveSong?: boolean }) => {
       sfxEngine.stopAll();
       const urlsToRevoke = collectReferencedBlobUrls(timeline, undoStack, redoStack);
       for (const url of urlsToRevoke) {
         sfxEngine.revokeLocalUrl(url);
       }
+      if (!options?.preserveSong) {
+        handleClearSong();
+        handleClearBgMedia();
+        setBackdropMeta(null);
+      }
       setTimeline(nextState);
       setUndoStack([]);
       setRedoStack([]);
     },
-    [timeline, undoStack, redoStack, collectReferencedBlobUrls]
+    [timeline, undoStack, redoStack, collectReferencedBlobUrls, handleClearSong, handleClearBgMedia]
   );
 
   return (
@@ -356,15 +643,17 @@ export default function App() {
             FrameVault
           </a>
 
-          <nav aria-label="Workspace sections" className="flex items-center gap-3 text-xs font-medium sm:gap-6 sm:text-sm">
+          <nav aria-label="Workspace sections" className="flex items-center gap-2 overflow-x-auto text-xs font-medium sm:gap-5 sm:text-sm">
             {(
               [
-                ["analyze", "Analyze"],
-                ["vault", "Vault"],
-                ["bundles", "Bundles"],
-                ["timeline", "Timeline"],
-              ] as Array<[ActiveTab, string]>
-            ).map(([tabId, label]) => {
+                ["analyze", "Analyze", "Analyze"],
+                ["vault", "Vault", "Vault"],
+                ["bundles", "Bundles", "Bundles"],
+                ["timeline", "Timeline", "Timeline"],
+                ["director", "Song Director", "Director"],
+                ["upload-desk", "Upload Desk", "Desk"],
+              ] as Array<[ActiveTab, string, string]>
+            ).map(([tabId, label, shortLabel]) => {
               const active = activeTab === tabId;
               return (
                 <button
@@ -377,7 +666,8 @@ export default function App() {
                       : "border-transparent text-[#9AA4B2] hover:text-[#EEF1F5]"
                   }`}
                 >
-                  {label}
+                  <span className="sm:hidden">{shortLabel}</span>
+                  <span className="hidden sm:inline">{label}</span>
                 </button>
               );
             })}
@@ -400,11 +690,11 @@ export default function App() {
         <SetupBanner onDismiss={() => setBannerDismissed(true)} />
       )}
 
-      {storageWarning && (
+      {storageBannerKind && (
         <div
           role="alert"
           className={`border-b px-4 py-2.5 text-xs sm:px-6 ${
-            storageWarning.kind === "quota"
+            storageBannerKind === "quota"
               ? "border-[#5B2929] bg-[#1E1212] text-[#FCA5A5]"
               : "border-[#4B381B] bg-[#1A150D] text-[#F5D28B]"
           }`}
@@ -412,7 +702,7 @@ export default function App() {
           <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-3">
             <span className="inline-flex items-center gap-2">
               <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              {storageWarning.message}
+              {storageBannerMessage}
             </span>
             <button
               type="button"
@@ -432,7 +722,7 @@ export default function App() {
             geminiConfigured={geminiConfigured}
             recentAnalyses={analyses}
             storageApproxBytes={storageApproxBytes}
-            storageQuotaExceeded={storageWarning?.kind === "quota"}
+            storageQuotaExceeded={storageQuotaExceeded}
             onExportVault={handleExportVault}
             onAnalysisComplete={handleAnalysisComplete}
             onOpenVault={() => setActiveTab("vault")}
@@ -470,6 +760,19 @@ export default function App() {
             bundles={bundles}
             canUndo={undoStack.length > 0}
             canRedo={redoStack.length > 0}
+            sessionSong={sessionSong}
+            songMuted={songMuted}
+            backdropMeta={backdropMeta}
+            bgMedia={bgMedia}
+            onAttachSongFile={handleAttachSongFile}
+            onClearSong={handleClearSong}
+            onToggleSongMute={() => setSongMuted((m) => !m)}
+            onAttachBgMedia={handleAttachBgMedia}
+            onClearBgMedia={handleClearBgMedia}
+            onSetRemoteBgMedia={handleSetRemoteBgMedia}
+            onSetClipStockMedia={handleSetClipStockMedia}
+            onApplyAutoFillStockMedia={handleApplyAutoFillStockMedia}
+            onAddStockVideoClip={handleAddStockVideoClip}
             onApplyPatch={handleApplyTimelinePatch}
             onUndo={handleUndo}
             onRedo={handleRedo}
@@ -479,6 +782,38 @@ export default function App() {
             onSetClipAudio={handleSetClipAudio}
             onToggleClipMute={handleToggleClipMute}
             onResetTimeline={handleResetTimeline}
+          />
+        )}
+
+        {activeTab === "director" && (
+          <SongDirectorView
+            geminiConfigured={geminiConfigured}
+            bundles={bundles}
+            templates={templates}
+            timeline={timeline}
+            savedPlans={directorPlans}
+            onSavePlan={(plan) => setDirectorPlans((prev) => [plan, ...prev])}
+            onDeletePlan={(id) => setDirectorPlans((prev) => prev.filter((p) => p.id !== id))}
+            onLoadTimelineState={handleResetTimeline}
+            onAttachSongFile={handleAttachSongFile}
+            onSetBackdropMeta={setBackdropMeta}
+            onOpenTimeline={() => setActiveTab("timeline")}
+            onOpenVault={() => setActiveTab("vault")}
+          />
+        )}
+
+        {activeTab === "upload-desk" && (
+          <UploadDeskView
+            geminiConfigured={geminiConfigured}
+            bundles={bundles}
+            analyses={analyses}
+            templates={templates}
+            editingSkills={editingSkills}
+            swipeEntries={swipeEntries}
+            onAddSkill={(skill) => setEditingSkills((prev) => [skill, ...prev])}
+            onDeleteSkill={(id) => setEditingSkills((prev) => prev.filter((s) => s.id !== id))}
+            onAddSwipe={(entry) => setSwipeEntries((prev) => [entry, ...prev])}
+            onDeleteSwipe={(id) => setSwipeEntries((prev) => prev.filter((e) => e.id !== id))}
           />
         )}
       </main>

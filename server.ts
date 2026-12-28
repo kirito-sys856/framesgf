@@ -6,6 +6,9 @@ import { fileURLToPath } from "node:url";
 import { isGeminiConfigured } from "./server/gemini.ts";
 import { handleAnalyzeVideo } from "./server/routes/analyze.ts";
 import { handleEditorPatch } from "./server/routes/editorChat.ts";
+import { handleGenerateReelPack, handleYtToSkill } from "./server/routes/growth.ts";
+import { handleDirectorPlan } from "./server/routes/director.ts";
+import { handleMediaProxy, handleMediaSearch, handleMediaStatus } from "./server/routes/media.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
@@ -29,6 +32,30 @@ async function startServer() {
 
   app.post("/api/editor/patch", (req, res) => {
     void handleEditorPatch(req, res);
+  });
+
+  app.post("/api/growth/reel-pack", (req, res) => {
+    void handleGenerateReelPack(req, res);
+  });
+
+  app.post("/api/growth/yt-to-skill", (req, res) => {
+    void handleYtToSkill(req, res);
+  });
+
+  app.post("/api/director/plan", (req, res) => {
+    void handleDirectorPlan(req, res);
+  });
+
+  app.get("/api/media/status", (req, res) => {
+    handleMediaStatus(req, res);
+  });
+
+  app.get("/api/media/search", (req, res) => {
+    void handleMediaSearch(req, res);
+  });
+
+  app.get("/api/media/proxy", (req, res) => {
+    void handleMediaProxy(req, res);
   });
 
   if (isProduction) {

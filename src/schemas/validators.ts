@@ -1,6 +1,8 @@
 import type { MoodVector } from "./common.ts";
 import type { PairedBundle, TemplateCategory, TemplateItem } from "./template.ts";
 import type { VideoAnalysis } from "./videoAnalysis.ts";
+import type { EditingSkillCard, SwipeEntry } from "./growth.ts";
+import type { SavedDirectorPlan } from "./director.ts";
 
 export interface VaultExportPayload {
   format: "framevault-vault";
@@ -9,6 +11,9 @@ export interface VaultExportPayload {
   templates: TemplateItem[];
   bundles: PairedBundle[];
   analyses: VideoAnalysis[];
+  editingSkills?: EditingSkillCard[];
+  swipeEntries?: SwipeEntry[];
+  directorPlans?: SavedDirectorPlan[];
 }
 
 const VALID_CATEGORIES = new Set<TemplateCategory>([
@@ -91,6 +96,30 @@ export function validateVaultExportPayload(
     return { ok: false, error: `Bundle at index ${invalidBundleIdx} failed schema validation.` };
   }
   const analyses = Array.isArray(obj.analyses) ? (obj.analyses as VideoAnalysis[]) : [];
+  const editingSkills = Array.isArray(obj.editingSkills)
+    ? (obj.editingSkills as EditingSkillCard[]).filter(
+        (s) => s && typeof s.id === "string" && typeof s.title === "string" && Array.isArray(s.steps)
+      )
+    : undefined;
+  const swipeEntries = Array.isArray(obj.swipeEntries)
+    ? (obj.swipeEntries as SwipeEntry[]).filter(
+        (e) =>
+          e &&
+          typeof e.id === "string" &&
+          typeof e.medianViews === "number" &&
+          typeof e.reelViews === "number"
+      )
+    : undefined;
+  const directorPlans = Array.isArray(obj.directorPlans)
+    ? (obj.directorPlans as SavedDirectorPlan[]).filter(
+        (p) =>
+          p &&
+          typeof p.id === "string" &&
+          p.audioProfile &&
+          p.blueprint &&
+          Array.isArray(p.blueprint.segments)
+      )
+    : undefined;
   return {
     ok: true,
     payload: {
@@ -100,6 +129,9 @@ export function validateVaultExportPayload(
       templates: obj.templates as TemplateItem[],
       bundles: obj.bundles as PairedBundle[],
       analyses,
+      ...(editingSkills ? { editingSkills } : {}),
+      ...(swipeEntries ? { swipeEntries } : {}),
+      ...(directorPlans ? { directorPlans } : {}),
     },
   };
 }

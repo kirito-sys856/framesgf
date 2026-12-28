@@ -2,7 +2,7 @@ import type { SamplingPlan } from "../schemas/common";
 
 export const MAX_RECOMMENDED_DURATION_MS = 60_000;
 export const FAST_CLIP_THRESHOLD_MS = 25_000;
-export const DEFAULT_MAX_FRAMES_FOR_GEMINI = 32;
+export const DEFAULT_MAX_FRAMES_FOR_GEMINI = 16;
 
 export interface BuildSamplingPlanInput {
   durationMs: number;
@@ -15,9 +15,8 @@ export interface BuildSamplingPlanInput {
 
 /**
  * Pure-code adaptive sampling planner.
- * Uses 2 FPS baseline (<=500ms gap) for clips under 25s so fast opening titles
- * and mid-clip reveals are captured, and 1 FPS for longer clips, adding short
- * burst windows around detected scene cuts while respecting token caps.
+ * Uses 2 FPS baseline for clips under 25s and 1 FPS for longer clips, adding short
+ * burst windows around detected scene cuts while capping frames (16 / 14) for fast analysis.
  */
 export function buildAdaptiveSamplingPlan(input: BuildSamplingPlanInput): SamplingPlan {
   const durationMs = Math.max(0, Math.round(input.durationMs));
@@ -25,7 +24,7 @@ export function buildAdaptiveSamplingPlan(input: BuildSamplingPlanInput): Sampli
   const baseFps: 1 | 2 = input.baseFps ?? (durationMs < FAST_CLIP_THRESHOLD_MS ? 2 : 1);
   const cutBurstFps = Math.max(baseFps, Math.min(6, Math.round(input.cutBurstFps ?? 4)));
   const radius = Math.max(150, Math.min(1000, Math.round(input.cutWindowRadiusMs ?? 450)));
-  const defaultCap = durationMs < FAST_CLIP_THRESHOLD_MS ? 36 : 24;
+  const defaultCap = durationMs < FAST_CLIP_THRESHOLD_MS ? 16 : 14;
   const maxFrames = Math.max(4, Math.min(50, Math.round(input.maxFrames ?? defaultCap)));
 
   if (durationMs === 0) {

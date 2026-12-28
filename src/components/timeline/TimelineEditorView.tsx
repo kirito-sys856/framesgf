@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Download,
+  Film,
   Lock,
+  Music,
   Paperclip,
   Pause,
   Play,
@@ -11,9 +14,11 @@ import {
   Unlock,
   Volume2,
   VolumeX,
+  X,
 } from "lucide-react";
 import type { AspectRatio } from "../../schemas/common.ts";
 import type { PairedBundle, TemplateItem } from "../../schemas/template.ts";
+import type { StockMediaAsset } from "../../schemas/media.ts";
 import type { ResolvedAudioAsset } from "../../schemas/videoAnalysis.ts";
 import type { TimelineClip, TimelinePatch, TimelineState } from "../../schemas/timeline.ts";
 import {
@@ -25,8 +30,16 @@ import { findTriggeredSfxClips } from "../../core/sfxAudioMath.ts";
 import { sfxEngine } from "../../audio/sfxEngine.ts";
 import { getCategoryLabel } from "../../core/templateExtractor.ts";
 import { TimelinePreview } from "./TimelinePreview.tsx";
+import type { PreviewBackdropMeta, SessionBgMedia } from "./TimelinePreview.tsx";
 import { ClipInspector } from "./ClipInspector.tsx";
 import { ChatAutoEditor } from "./ChatAutoEditor.tsx";
+import { ExportVideoDrawer } from "./ExportVideoDrawer.tsx";
+import { MediaSearchDrawer } from "./MediaSearchDrawer.tsx";
+
+export interface SessionSongAsset {
+  fileName: string;
+  objectUrl: string;
+}
 
 interface TimelineEditorViewProps {
   geminiConfigured: boolean;
@@ -35,6 +48,19 @@ interface TimelineEditorViewProps {
   bundles: PairedBundle[];
   canUndo: boolean;
   canRedo: boolean;
+  sessionSong?: SessionSongAsset | null;
+  songMuted?: boolean;
+  backdropMeta?: PreviewBackdropMeta | null;
+  bgMedia?: SessionBgMedia | null;
+  onAttachSongFile?: (file: File) => void;
+  onClearSong?: () => void;
+  onToggleSongMute?: () => void;
+  onAttachBgMedia?: (file: File) => void;
+  onClearBgMedia?: () => void;
+  onSetRemoteBgMedia?: (asset: StockMediaAsset) => void;
+  onSetClipStockMedia?: (clipId: string, asset: StockMediaAsset) => void;
+  onApplyAutoFillStockMedia?: (assignments: Array<{ clipId: string; asset: StockMediaAsset }>) => void;
+  onAddStockVideoClip?: (asset: StockMediaAsset, startMs: number) => void;
   onApplyPatch: (
     patch: TimelinePatch,
     options?: { approvalGranted?: boolean; allowLockedOverride?: boolean }
@@ -73,6 +99,19 @@ export function TimelineEditorView({
   bundles,
   canUndo,
   canRedo,
+  sessionSong = null,
+  songMuted = false,
+  backdropMeta = null,
+  bgMedia = null,
+  onAttachSongFile,
+  onClearSong,
+  onToggleSongMute,
+  onAttachBgMedia,
+  onClearBgMedia,
+  onSetRemoteBgMedia,
+  onSetClipStockMedia,
+  onApplyAutoFillStockMedia,
+  onAddStockVideoClip,
   onApplyPatch,
   onUndo,
   onRedo,
@@ -92,6 +131,8 @@ export function TimelineEditorView({
   const [libraryFilter, setLibraryFilter] = useState<string>("all");
   const [libraryQuery, setLibraryQuery] = useState("");
   const [libraryVisibleCount, setLibraryVisibleCount] = useState(36);
+  const [showExportDrawer, setShowExportDrawer] = useState(false);
+  const [showMediaDrawer, setShowMediaDrawer] = useState(false);
 
   const [dragPreview, setDragPreview] = useState<{ clipId: string; startMs: number; endMs: number } | null>(null);
   const dragRef = useRef<DragSession | null>(null);
@@ -100,23 +141,61 @@ export function TimelineEditorView({
   const timelineRef = useRef(timeline);
   const justStartedRef = useRef(false);
   const triggeredThisRunRef = useRef<Set<string>>(new Set());
+  const songAudioRef = useRef<HTMLAudioElement | null>(null);
 
   useEffect(() => {
     timelineRef.current = timeline;
   }, [timeline]);
 
+  // Keep <audio> mute state synced cleanly
   useEffect(() => {
+    const audio = songAudioRef.current;
+    if (!audio) return;
+    audio.muted = Boolean(songMuted);
+  }, [songMuted, sessionSong?.objectUrl]);
+
+  // Stop audio & SFX on unmount
+  useEffect(() => {
+    const audio = songAudioRef.current;
     return () => {
       sfxEngine.stopAll();
+      if (audio) {
+        audio.pause();
+      }
     };
   }, []);
 
-  // Smooth playback loop with synchronized, once-per-crossing SFX triggers
+  // Reset playhead if song URL is removed while playing
   useEffect(() => {
+    if (!sessionSong && songAudioRef.current) {
+      songAudioRef.current.pause();
+    }
+  }, [sessionSong]);
+
+  // Smooth playback loop with synchronized session song audio + once-per-crossing SFX triggers
+  useEffect(() => {
+    const audio = songAudioRef.current;
+
     if (!playing) {
       lastFrameRef.current = null;
       sfxEngine.stopAll();
+      if (audio) audio.pause();
       return;
+    }
+
+    if (audio && sessionSong?.objectUrl) {
+      const targetSec = Math.max(0, playheadRef.current / 1000);
+      if (Math.abs(audio.currentTime - targetSec) > 0.08) {
+        try {
+          audio.currentTime = targetSec;
+        } catch {
+          // Ignore seek before metadata ready
+        }
+      }
+      audio.muted = Boolean(songMuted);
+      void audio.play().catch(() => {
+        // Autoplay restriction fallback: visual playback continues cleanly
+      });
     }
 
     let rafId = 0;
@@ -126,13 +205,31 @@ export function TimelineEditorView({
       lastFrameRef.current = ts;
 
       const prevMs = playheadRef.current;
-      const nextRaw = prevMs + dt;
+      const activeAudio = songAudioRef.current;
+      const useAudioClock = Boolean(
+        activeAudio &&
+          sessionSong?.objectUrl &&
+          !activeAudio.paused &&
+          !activeAudio.ended &&
+          activeAudio.readyState >= 2
+      );
+      const nextRaw = useAudioClock
+        ? activeAudio!.currentTime * 1000
+        : prevMs + dt;
       const dur = timelineRef.current.durationMs;
       const includeAtStart = justStartedRef.current;
       justStartedRef.current = false;
 
-      if (nextRaw >= dur) {
+      if (nextRaw >= dur || activeAudio?.ended) {
         sfxEngine.stopAll();
+        if (activeAudio) {
+          activeAudio.pause();
+          try {
+            activeAudio.currentTime = 0;
+          } catch {
+            // Ignore seek errors
+          }
+        }
         triggeredThisRunRef.current.clear();
         playheadRef.current = 0;
         setPlayheadMs(0);
@@ -161,8 +258,9 @@ export function TimelineEditorView({
     return () => {
       cancelAnimationFrame(rafId);
       sfxEngine.stopAll();
+      if (audio) audio.pause();
     };
-  }, [playing]);
+  }, [playing, sessionSong?.objectUrl, songMuted]);
 
   // Global drag listeners for smooth clip move & trim
   useEffect(() => {
@@ -311,6 +409,13 @@ export function TimelineEditorView({
     const rect = e.currentTarget.getBoundingClientRect();
     const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
     const nextMs = Math.round(ratio * timeline.durationMs);
+    if (songAudioRef.current) {
+      try {
+        songAudioRef.current.currentTime = nextMs / 1000;
+      } catch {
+        // Ignore seek errors
+      }
+    }
     playheadRef.current = nextMs;
     setPlayheadMs(nextMs);
   };
@@ -407,6 +512,38 @@ export function TimelineEditorView({
           <button
             type="button"
             onClick={() => {
+              setShowMediaDrawer((v) => !v);
+              setShowExportDrawer(false);
+            }}
+            aria-expanded={showMediaDrawer}
+            className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+              showMediaDrawer
+                ? "border-[#E5A93C] bg-[#2D2414] text-[#FDE68A]"
+                : "border-[#2A3340] bg-[#12161B] text-[#EEF1F5] hover:border-[#E5A93C]/70"
+            }`}
+          >
+            <Film className="h-3.5 w-3.5 text-[#E5A93C]" aria-hidden="true" />
+            Find B-Roll
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setShowExportDrawer((v) => !v);
+              setShowMediaDrawer(false);
+            }}
+            aria-expanded={showExportDrawer}
+            className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors ${
+              showExportDrawer
+                ? "border-[#E5A93C] bg-[#2D2414] text-[#FDE68A]"
+                : "border-[#E5A93C]/70 bg-[#E5A93C] text-[#0B0D10] hover:bg-[#F0B84E]"
+            }`}
+          >
+            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+            Export Video
+          </button>
+          <button
+            type="button"
+            onClick={() => {
               sfxEngine.stopAll();
               triggeredThisRunRef.current.clear();
               setPlaying(false);
@@ -445,24 +582,94 @@ export function TimelineEditorView({
         </div>
       )}
 
+      {showMediaDrawer && (
+        <MediaSearchDrawer
+          timeline={timeline}
+          aspectRatio={aspectRatio}
+          selectedClip={selectedClip}
+          playheadMs={playheadMs}
+          moodTags={backdropMeta?.moodTags ?? []}
+          onClose={() => setShowMediaDrawer(false)}
+          onAttachClipMedia={(clipId, asset) => {
+            onSetClipStockMedia?.(clipId, asset);
+            setFeedback({
+              kind: "ok",
+              text: `Attached ${asset.provider} ${asset.type} "${asset.title}" to timeline.`,
+            });
+          }}
+          onAddNewClipMedia={(asset, startMs) => {
+            onAddStockVideoClip?.(asset, startMs);
+            setFeedback({
+              kind: "ok",
+              text: `Added ${asset.provider} ${asset.type} "${asset.title}" onto Video track.`,
+            });
+          }}
+          onApplyAutoFill={(assignments) => {
+            onApplyAutoFillStockMedia?.(assignments);
+            setFeedback({
+              kind: "ok",
+              text: `Auto-filled ${assignments.length} B-roll section(s) onto Video track.`,
+            });
+          }}
+          onSetBackgroundMedia={(asset) => {
+            onSetRemoteBgMedia?.(asset);
+            setFeedback({
+              kind: "ok",
+              text: `Set "${asset.title}" (${asset.provider}) as background.`,
+            });
+          }}
+        />
+      )}
+
+      {showExportDrawer && (
+        <ExportVideoDrawer
+          timeline={timeline}
+          templates={templates}
+          sessionSong={sessionSong}
+          songMuted={songMuted}
+          backdropMeta={backdropMeta}
+          bgMedia={bgMedia}
+          defaultAspectRatio={
+            aspectRatio === "1:1" || aspectRatio === "16:9" ? aspectRatio : "9:16"
+          }
+          onClose={() => setShowExportDrawer(false)}
+          onPausePreview={() => {
+            sfxEngine.stopAll();
+            songAudioRef.current?.pause();
+            setPlaying(false);
+          }}
+        />
+      )}
+
       {/* Main split: Preview + Timeline left, Chat/Inspector right */}
       <div className="grid gap-5 lg:grid-cols-[1fr_340px] items-start">
         <div className="space-y-4 min-w-0">
-          {/* Live CSS/HTML previewer */}
+          {/* Hidden session-only song <audio> element */}
+          {sessionSong?.objectUrl && (
+            <audio ref={songAudioRef} src={sessionSong.objectUrl} preload="auto" />
+          )}
+
+          {/* Live procedural canvas / HTML5 previewer */}
           <TimelinePreview
             timeline={timeline}
             playheadMs={playheadMs}
             aspectRatio={aspectRatio}
             templates={templates}
+            playing={playing}
+            backdropMeta={backdropMeta}
+            bgMedia={bgMedia}
+            onAttachBgMedia={onAttachBgMedia}
+            onClearBgMedia={onClearBgMedia}
           />
 
           {/* Transport bar */}
-          <div className="flex items-center gap-3 rounded-lg border border-[#242B35] bg-[#12161B] px-4 py-2.5">
+          <div className="flex flex-wrap items-center gap-3 rounded-lg border border-[#242B35] bg-[#12161B] px-4 py-2.5">
             <button
               type="button"
               onClick={() => {
                 if (playing) {
                   sfxEngine.stopAll();
+                  songAudioRef.current?.pause();
                   setPlaying(false);
                 } else {
                   void sfxEngine.unlockAudioContext();
@@ -491,11 +698,88 @@ export function TimelineEditorView({
                 triggeredThisRunRef.current.clear();
                 setPlaying(false);
                 const nextMs = Number(e.target.value);
+                if (songAudioRef.current) {
+                  songAudioRef.current.pause();
+                  try {
+                    songAudioRef.current.currentTime = nextMs / 1000;
+                  } catch {
+                    // Ignore seek errors
+                  }
+                }
                 playheadRef.current = nextMs;
                 setPlayheadMs(nextMs);
               }}
-              className="flex-1 accent-[#E5A93C]"
+              className="min-w-[120px] flex-1 accent-[#E5A93C]"
             />
+
+            {onAttachSongFile && (
+              <div className="flex shrink-0 items-center gap-1.5">
+                <input
+                  id="timeline-song-input"
+                  type="file"
+                  accept=".mp3,.wav,.m4a,audio/mpeg,audio/wav,audio/mp4,audio/x-m4a"
+                  className="sr-only"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) {
+                      setPlaying(false);
+                      onAttachSongFile(f);
+                      setFeedback({ kind: "ok", text: `Attached song "${f.name}" for this session.` });
+                    }
+                    e.target.value = "";
+                  }}
+                />
+                {sessionSong ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={onToggleSongMute}
+                      aria-label={songMuted ? "Unmute song" : "Mute song"}
+                      className={`rounded border p-1 ${
+                        songMuted
+                          ? "border-[#5B2929] bg-[#1E1212] text-[#F87171]"
+                          : "border-[#2A3340] bg-[#0B0D10] text-[#34D399]"
+                      }`}
+                    >
+                      {songMuted ? (
+                        <VolumeX className="h-3.5 w-3.5" aria-hidden="true" />
+                      ) : (
+                        <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                    </button>
+                    <label
+                      htmlFor="timeline-song-input"
+                      title={`Change song (${sessionSong.fileName})`}
+                      className="inline-flex max-w-[160px] cursor-pointer items-center gap-1.5 rounded border border-[#2A3340] bg-[#0B0D10] px-2 py-1 text-[11px] text-[#CBD5E1] hover:border-[#E5A93C]"
+                    >
+                      <Music className="h-3 w-3 shrink-0 text-[#E5A93C]" aria-hidden="true" />
+                      <span className="truncate">{sessionSong.fileName}</span>
+                    </label>
+                    {onClearSong && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPlaying(false);
+                          onClearSong();
+                        }}
+                        aria-label="Detach song"
+                        className="rounded border border-[#2A3340] bg-[#0B0D10] p-1 text-[#6C7684] hover:text-[#FCA5A5]"
+                      >
+                        <X className="h-3 w-3" aria-hidden="true" />
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <label
+                    htmlFor="timeline-song-input"
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded border border-[#2A3340] bg-[#0B0D10] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] hover:border-[#E5A93C] hover:text-[#EEF1F5]"
+                  >
+                    <Music className="h-3 w-3 text-[#E5A93C]" aria-hidden="true" />
+                    Attach / Change Song
+                  </label>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Multi-track timeline lanes */}
@@ -641,6 +925,12 @@ export function TimelineEditorView({
                                     aria-label={`Local audio: ${clip.resolvedAsset.title}`}
                                   />
                                 )
+                              )}
+                              {track.id === "trk_video" && Boolean(clip.params.stockMediaId) && (
+                                <span
+                                  title={`Stock ${String(clip.params.stockMediaType ?? "media")} (${String(clip.params.stockProvider ?? "")})`}
+                                  className="h-1.5 w-1.5 rounded-full bg-[#34D399]"
+                                />
                               )}
                               {clip.lockedFields.length > 0 && (
                                 <Lock className="h-2.5 w-2.5 text-[#E5A93C]" aria-hidden="true" />

@@ -26,7 +26,7 @@ export function deriveMoodTags(mood: MoodVector): string[] {
   else if (mood.valence <= 0.35) tags.push("moody");
 
   if (mood.tension >= 0.65) tags.push("dramatic");
-  else if (mood.tension <= 0.3) tags.push("relaxed");
+  else if (mood.tension <= 0.3 && mood.energy < 0.7) tags.push("relaxed");
 
   if (mood.warmth >= 0.65) tags.push("warm");
   else if (mood.warmth <= 0.35) tags.push("cool");

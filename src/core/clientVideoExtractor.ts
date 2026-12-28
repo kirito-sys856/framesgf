@@ -102,19 +102,68 @@ function quantizePalette(pixels: Uint8ClampedArray, maxColors = 5): {
   };
 }
 
+export const DIFF_MEAN_THRESHOLD = 0.1;
+export const DIFF_BLOCK_THRESHOLD = 0.22;
+
+export interface FrameDiffMetrics {
+  meanDiff: number;
+  maxBlockDiff: number;
+}
+
 /**
- * Simple normalized mean absolute pixel difference (0..1) on tiny grayscale/RGB canvas snapshots.
+ * Pure normalized pixel difference metrics (0..1) comparing two RGBA frame buffers.
+ * Computes both global mean absolute RGB diff and the highest diff across a 4x4 spatial grid,
+ * allowing localized changes (dark-background lyric swaps, card replacements) to trigger cuts.
  */
-function frameDiffScore(prev: Uint8ClampedArray, curr: Uint8ClampedArray): number {
-  const len = Math.min(prev.length, curr.length);
-  if (len === 0) return 0;
-  let diffSum = 0;
-  let count = 0;
-  for (let i = 0; i < len; i += 8) {
-    diffSum += Math.abs(prev[i] - curr[i]) + Math.abs(prev[i + 1] - curr[i + 1]) + Math.abs(prev[i + 2] - curr[i + 2]);
-    count += 3;
+export function computeFrameDiffMetrics(
+  prev: Uint8ClampedArray,
+  curr: Uint8ClampedArray,
+  width: number,
+  height: number
+): FrameDiffMetrics {
+  const pixelCount = Math.min(
+    Math.floor(prev.length / 4),
+    Math.floor(curr.length / 4),
+    width * height
+  );
+  if (pixelCount <= 0 || width <= 0 || height <= 0) {
+    return { meanDiff: 0, maxBlockDiff: 0 };
   }
-  return count > 0 ? diffSum / (count * 255) : 0;
+
+  const blockSums = new Float64Array(16);
+  const blockCounts = new Uint32Array(16);
+  let totalDiff = 0;
+
+  for (let p = 0; p < pixelCount; p++) {
+    const i = p * 4;
+    const d =
+      (Math.abs(prev[i] - curr[i]) +
+        Math.abs(prev[i + 1] - curr[i + 1]) +
+        Math.abs(prev[i + 2] - curr[i + 2])) /
+      765;
+    totalDiff += d;
+
+    const x = p % width;
+    const y = Math.floor(p / width);
+    const bx = Math.min(3, Math.floor((x * 4) / width));
+    const by = Math.min(3, Math.floor((y * 4) / height));
+    const bIdx = by * 4 + bx;
+    blockSums[bIdx] += d;
+    blockCounts[bIdx]++;
+  }
+
+  let maxBlockDiff = 0;
+  for (let b = 0; b < 16; b++) {
+    if (blockCounts[b] > 0) {
+      const avg = blockSums[b] / blockCounts[b];
+      if (avg > maxBlockDiff) maxBlockDiff = avg;
+    }
+  }
+
+  return {
+    meanDiff: totalDiff / pixelCount,
+    maxBlockDiff,
+  };
 }
 
 function seekVideo(video: HTMLVideoElement, timeSec: number): Promise<void> {
@@ -222,7 +271,6 @@ export async function extractVideoLocally(
 
     const sceneCutsMs: number[] = [];
     const pooledSamples: number[] = [];
-    const DIFF_THRESHOLD = 0.19; // Basic lightweight cut threshold
 
     for (let i = 0; i < probeTimestamps.length; i++) {
       const tMs = probeTimestamps[i];
@@ -232,9 +280,17 @@ export async function extractVideoLocally(
       const imageData = probeCtx.getImageData(0, 0, probeW, probeH).data;
 
       if (prevPixels) {
-        const diff = frameDiffScore(prevPixels, imageData);
+        const { meanDiff, maxBlockDiff } = computeFrameDiffMetrics(
+          prevPixels,
+          imageData,
+          probeW,
+          probeH
+        );
         const lastCut = sceneCutsMs[sceneCutsMs.length - 1] ?? -1000;
-        if (diff >= DIFF_THRESHOLD && tMs - lastCut >= 600) {
+        if (
+          (meanDiff >= DIFF_MEAN_THRESHOLD || maxBlockDiff >= DIFF_BLOCK_THRESHOLD) &&
+          tMs - lastCut >= 600
+        ) {
           sceneCutsMs.push(tMs);
         }
       }
@@ -262,13 +318,13 @@ export async function extractVideoLocally(
     const samplingPlan = buildAdaptiveSamplingPlan({
       durationMs,
       sceneCutsMs,
-      maxFrames: durationMs < 25_000 ? 34 : 20,
+      maxFrames: durationMs < 25_000 ? 16 : 14,
     });
     const pacingCutPerMin = calculatePacingCutPerMin(durationMs, sceneCutsMs);
 
-    // Pass 2: capture compact JPEG frames (max 512px wide) for Gemini token efficiency
+    // Pass 2: capture compact JPEG frames (max 448px wide, q=0.65) for fast vision analysis
     captureCanvas = document.createElement("canvas");
-    const maxDim = 512;
+    const maxDim = 448;
     const scale = Math.min(1, maxDim / Math.max(width, height));
     captureCanvas.width = Math.max(160, Math.round(width * scale));
     captureCanvas.height = Math.max(160, Math.round(height * scale));
@@ -284,7 +340,7 @@ export async function extractVideoLocally(
       );
       await seekVideo(video, tMs / 1000);
       captureCtx.drawImage(video, 0, 0, captureCanvas.width, captureCanvas.height);
-      const dataUrl = captureCanvas.toDataURL("image/jpeg", 0.72);
+      const dataUrl = captureCanvas.toDataURL("image/jpeg", 0.65);
       const dataBase64 = dataUrl.split(",")[1] ?? "";
       const isCutWindow = samplingPlan.cutWindowsMs.some((w) => tMs >= w.startMs && tMs <= w.endMs);
       frames.push({

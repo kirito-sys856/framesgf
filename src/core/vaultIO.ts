@@ -1,12 +1,17 @@
 import type { PairedBundle, TemplateItem } from "../schemas/template";
 import type { VideoAnalysis } from "../schemas/videoAnalysis";
+import type { EditingSkillCard, SwipeEntry } from "../schemas/growth";
+import type { SavedDirectorPlan } from "../schemas/director";
 import { validateVaultExportPayload } from "../schemas/validators";
 import type { VaultExportPayload } from "../schemas/validators";
 
 export function serializeVaultExport(
   templates: TemplateItem[],
   bundles: PairedBundle[],
-  analyses: VideoAnalysis[]
+  analyses: VideoAnalysis[],
+  editingSkills?: EditingSkillCard[],
+  swipeEntries?: SwipeEntry[],
+  directorPlans?: SavedDirectorPlan[]
 ): string {
   const payload: VaultExportPayload = {
     format: "framevault-vault",
@@ -15,6 +20,9 @@ export function serializeVaultExport(
     templates,
     bundles,
     analyses,
+    ...(editingSkills && editingSkills.length > 0 ? { editingSkills } : {}),
+    ...(swipeEntries && swipeEntries.length > 0 ? { swipeEntries } : {}),
+    ...(directorPlans && directorPlans.length > 0 ? { directorPlans } : {}),
   };
   return JSON.stringify(payload, null, 2);
 }
@@ -38,16 +46,25 @@ export function mergeVaultData(
   existingTemplates: TemplateItem[],
   existingBundles: PairedBundle[],
   existingAnalyses: VideoAnalysis[],
-  incoming: VaultExportPayload
+  incoming: VaultExportPayload,
+  existingSkills: EditingSkillCard[] = [],
+  existingSwipe: SwipeEntry[] = [],
+  existingPlans: SavedDirectorPlan[] = []
 ): {
   templates: TemplateItem[];
   bundles: PairedBundle[];
   analyses: VideoAnalysis[];
+  editingSkills: EditingSkillCard[];
+  swipeEntries: SwipeEntry[];
+  directorPlans: SavedDirectorPlan[];
   addedTemplates: number;
   updatedTemplates: number;
   skippedLockedTemplates: number;
   addedBundles: number;
   addedAnalyses: number;
+  addedSkills: number;
+  addedSwipe: number;
+  addedPlans: number;
 } {
   const tplMap = new Map(existingTemplates.map((t) => [t.id, t]));
   let addedTemplates = 0;
@@ -88,14 +105,47 @@ export function mergeVaultData(
     }
   }
 
+  const skillMap = new Map(existingSkills.map((s) => [s.id, s]));
+  let addedSkills = 0;
+  for (const inc of incoming.editingSkills ?? []) {
+    if (!skillMap.has(inc.id)) {
+      skillMap.set(inc.id, inc);
+      addedSkills++;
+    }
+  }
+
+  const swipeMap = new Map(existingSwipe.map((e) => [e.id, e]));
+  let addedSwipe = 0;
+  for (const inc of incoming.swipeEntries ?? []) {
+    if (!swipeMap.has(inc.id)) {
+      swipeMap.set(inc.id, inc);
+      addedSwipe++;
+    }
+  }
+
+  const planMap = new Map(existingPlans.map((p) => [p.id, p]));
+  let addedPlans = 0;
+  for (const inc of incoming.directorPlans ?? []) {
+    if (!planMap.has(inc.id)) {
+      planMap.set(inc.id, inc);
+      addedPlans++;
+    }
+  }
+
   return {
     templates: Array.from(tplMap.values()),
     bundles: Array.from(bundleMap.values()),
     analyses: Array.from(analysisMap.values()),
+    editingSkills: Array.from(skillMap.values()),
+    swipeEntries: Array.from(swipeMap.values()),
+    directorPlans: Array.from(planMap.values()),
     addedTemplates,
     updatedTemplates,
     skippedLockedTemplates,
     addedBundles,
     addedAnalyses,
+    addedSkills,
+    addedSwipe,
+    addedPlans,
   };
 }

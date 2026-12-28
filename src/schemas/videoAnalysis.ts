@@ -281,7 +281,11 @@ export const VIDEO_ANALYSIS_RESPONSE_SCHEMA = {
           },
           textTransform: { type: "string", enum: ["none", "uppercase", "lowercase", "title"] },
           textAlign: { type: "string", enum: ["left", "center", "right"] },
-          relativeScale: { type: "number" },
+          relativeScale: {
+            type: "number",
+            description:
+              "Normalized font height as a fraction of frame height, strictly 0.02 to 0.25 — e.g., 0.04 subtitle, 0.08 lyric, 0.14 hero title. Do NOT output CSS em multipliers like 1.0.",
+          },
           letterSpacingEm: { type: "number" },
           lineHeight: { type: "number" },
           colorHex: { type: "string" },

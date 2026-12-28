@@ -144,9 +144,22 @@ export function assembleVideoAnalysis(
     const hasFallback = Array.isArray(cue.fallbackStack) && cue.fallbackStack.length > 0;
     if (!hasFallback) defaultedFields.push("fallbackStack");
 
+    let relativeScale = cue.relativeScale;
+    if (typeof relativeScale !== "number" || !Number.isFinite(relativeScale) || relativeScale <= 0) {
+      relativeScale = 0.08;
+      defaultedFields.push("relativeScale");
+    } else if (relativeScale > 0.35) {
+      relativeScale = 0.25;
+      defaultedFields.push("relativeScale");
+    } else if (relativeScale < 0.02) {
+      relativeScale = 0.02;
+      defaultedFields.push("relativeScale");
+    }
+
     return {
       ...cue,
       id: cue.id || `type_${idx + 1}`,
+      relativeScale,
       fontConfidence: hasConfidence
         ? Math.max(0, Math.min(1, cue.fontConfidence as number))
         : DEFAULT_FONT_CONFIDENCE,

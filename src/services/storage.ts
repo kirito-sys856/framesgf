@@ -1,10 +1,15 @@
 import type { PairedBundle, TemplateItem } from "../schemas/template.ts";
 import type { TimelineState } from "../schemas/timeline.ts";
 import type { VideoAnalysis } from "../schemas/videoAnalysis.ts";
+import type { EditingSkillCard, SwipeEntry } from "../schemas/growth.ts";
+import type { SavedDirectorPlan } from "../schemas/director.ts";
 import { createDefaultTimelineState } from "../core/patchEngine.ts";
 
 const STORAGE_KEY = "framevault.vault.v2";
 const TIMELINE_KEY = "framevault.timeline.v2";
+const SKILLS_KEY = "framevault.skills.v1";
+const SWIPE_KEY = "framevault.swipe.v1";
+const PLANS_KEY = "framevault.plans.v1";
 // Warn proactively around ~3.5MB (typical browser localStorage cap is ~5MB UTF-16/UTF-8)
 export const STORAGE_WARN_BYTES = 3_500_000;
 
@@ -137,6 +142,114 @@ export function saveTimelineState(state: TimelineState): StorageWriteResult {
         : err instanceof Error
           ? err.message
           : "Failed to save Timeline to local browser storage.",
+    };
+  }
+}
+
+export function loadEditingSkills(): EditingSkillCard[] {
+  try {
+    const raw = window.localStorage.getItem(SKILLS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as EditingSkillCard[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveEditingSkills(skills: EditingSkillCard[]): StorageWriteResult {
+  let serialized = "";
+  try {
+    serialized = JSON.stringify(skills);
+    window.localStorage.setItem(SKILLS_KEY, serialized);
+    return {
+      ok: true,
+      quotaExceeded: false,
+      approxBytes: estimateStorageBytes(serialized),
+    };
+  } catch (err: unknown) {
+    const quota = isQuotaError(err);
+    return {
+      ok: false,
+      quotaExceeded: quota,
+      approxBytes: estimateStorageBytes(serialized),
+      error: quota
+        ? "Browser storage is full (QuotaExceededError) while saving Editing Skills. Export your Vault JSON now."
+        : err instanceof Error
+          ? err.message
+          : "Failed to save Editing Skills to local browser storage.",
+    };
+  }
+}
+
+export function loadSwipeEntries(): SwipeEntry[] {
+  try {
+    const raw = window.localStorage.getItem(SWIPE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as SwipeEntry[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveSwipeEntries(entries: SwipeEntry[]): StorageWriteResult {
+  let serialized = "";
+  try {
+    serialized = JSON.stringify(entries);
+    window.localStorage.setItem(SWIPE_KEY, serialized);
+    return {
+      ok: true,
+      quotaExceeded: false,
+      approxBytes: estimateStorageBytes(serialized),
+    };
+  } catch (err: unknown) {
+    const quota = isQuotaError(err);
+    return {
+      ok: false,
+      quotaExceeded: quota,
+      approxBytes: estimateStorageBytes(serialized),
+      error: quota
+        ? "Browser storage is full (QuotaExceededError) while saving Swipe File entries. Export your Vault JSON now."
+        : err instanceof Error
+          ? err.message
+          : "Failed to save Swipe File entries to local browser storage.",
+    };
+  }
+}
+
+export function loadDirectorPlans(): SavedDirectorPlan[] {
+  try {
+    const raw = window.localStorage.getItem(PLANS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as SavedDirectorPlan[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveDirectorPlans(plans: SavedDirectorPlan[]): StorageWriteResult {
+  let serialized = "";
+  try {
+    serialized = JSON.stringify(plans);
+    window.localStorage.setItem(PLANS_KEY, serialized);
+    return {
+      ok: true,
+      quotaExceeded: false,
+      approxBytes: estimateStorageBytes(serialized),
+    };
+  } catch (err: unknown) {
+    const quota = isQuotaError(err);
+    return {
+      ok: false,
+      quotaExceeded: quota,
+      approxBytes: estimateStorageBytes(serialized),
+      error: quota
+        ? "Browser storage is full (QuotaExceededError) while saving Director Plans. Export your Vault JSON now."
+        : err instanceof Error
+          ? err.message
+          : "Failed to save Director Plans to local browser storage.",
     };
   }
 }

@@ -13,7 +13,8 @@ import {
   requeueFailedItems,
 } from "../../core/batchQueue.ts";
 import type { BatchQueueItem } from "../../core/batchQueue.ts";
-import { requestVideoAnalysis } from "../../services/apiClient.ts";
+import { ApiError, requestVideoAnalysis } from "../../services/apiClient.ts";
+import type { AnalyzeModelOption } from "../../services/apiClient.ts";
 import type { PairedBundle, TemplateItem } from "../../schemas/template.ts";
 import type { VideoAnalysis } from "../../schemas/videoAnalysis.ts";
 import { AnalysisBreakdown } from "./AnalysisBreakdown.tsx";
@@ -68,6 +69,7 @@ export function VideoAnalyzerView({
   const [batchPaused, setBatchPaused] = useState(false);
   const [cooldownSec, setCooldownSec] = useState(0);
   const [batchNotice, setBatchNotice] = useState<string | null>(null);
+  const [selectedModel, setSelectedModel] = useState<AnalyzeModelOption>("gemini-helium");
 
   const queueRef = useRef<BatchQueueItem<File>[]>([]);
   const runningRef = useRef(false);
@@ -234,6 +236,13 @@ export function VideoAnalyzerView({
             sourceTitle: target.title,
             localStats,
             frames: framesToSend,
+            model: selectedModel,
+            autoFallback: selectedModel === "gemini-helium",
+            onMeta: (meta) => {
+              if (meta.fallbackUsed && mountedRef.current) {
+                setBatchNotice("Gemini Helium hit quota (429) — automatically fell back to Flash Lite.");
+              }
+            },
           });
 
           // Release frame pack immediately before assembling/saving
@@ -263,6 +272,9 @@ export function VideoAnalyzerView({
           });
         } catch (err: unknown) {
           const message = err instanceof Error ? err.message : "Analysis failed.";
+          const isRateLimit =
+            (err instanceof ApiError && err.status === 429) || /429|rate limit/i.test(message);
+
           if (mountedRef.current) {
             updateQueueItem(targetId, {
               status: "failed",
@@ -270,6 +282,16 @@ export function VideoAnalyzerView({
               error: message,
               elapsedMs: Math.round(performance.now() - startedAt),
             });
+            if (isRateLimit) {
+              pausedRef.current = true;
+              setBatchPaused(true);
+              setBatchNotice(
+                "Batch paused on HTTP 429 to protect your daily quota. Switch model to Flash Lite or retry later."
+              );
+            }
+          }
+          if (isRateLimit) {
+            break;
           }
         } finally {
           localResult = null;
@@ -351,6 +373,13 @@ export function VideoAnalyzerView({
         sourceTitle: sourceTitle.trim() || "Untitled Clip",
         localStats: extraction.localStats,
         frames: extraction.frames,
+        model: selectedModel,
+        autoFallback: selectedModel === "gemini-helium",
+        onMeta: (meta) => {
+          if (meta.fallbackUsed) {
+            setBatchNotice("Gemini Helium hit quota (429) — automatically fell back to Flash Lite.");
+          }
+        },
       });
 
       const analysisId = makeAnalysisId();
@@ -390,8 +419,25 @@ export function VideoAnalyzerView({
             motion, filters, and SFX cues.
           </p>
         </div>
-        <div className="shrink-0 text-xs text-[#6C7684] tabular-nums">
-          Target clip &lt; 60s · 1–2 FPS base + cut bursts
+        <div className="flex shrink-0 flex-col items-start gap-2 md:items-end">
+          <div className="flex items-center gap-2 text-xs">
+            <label htmlFor="analyze-model-select" className="text-[#6C7684]">
+              Model
+            </label>
+            <select
+              id="analyze-model-select"
+              value={selectedModel}
+              disabled={analyzing || batchRunning}
+              onChange={(e) => setSelectedModel(e.target.value as AnalyzeModelOption)}
+              className="rounded-md border border-[#2A3340] bg-[#12161B] px-2.5 py-1 text-xs text-[#EEF1F5] focus:border-[#E5A93C] focus:outline-none disabled:opacity-50"
+            >
+              <option value="gemini-helium">Gemini Helium (low · auto-fallback)</option>
+              <option value="gemini-3.5-flash-lite">Flash Lite (minimal · fast)</option>
+            </select>
+          </div>
+          <div className="text-xs text-[#6C7684] tabular-nums">
+            Target clip &lt; 60s · cap 16 frames (&lt;25s) / 14 (&ge;25s) · 448px JPEG
+          </div>
         </div>
       </div>
 
