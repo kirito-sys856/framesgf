@@ -29,6 +29,7 @@ export const DROP_FLASH_DURATION_MS = 150;
 export const DROP_FLASH_COOLDOWN_MS = 2_000;
 export const MIN_KINETIC_HIT_MS = 900;
 export const MAX_KINETIC_HIT_MS = 3_200;
+export const MAX_SNAP_DISTANCE_MS = 450;
 
 export interface KineticHit {
   index: number;
@@ -99,6 +100,147 @@ export function cleanKineticLyricsLines(rawLyrics: string): string[] {
   }
 
   return cleaned;
+}
+
+const LRC_TIMESTAMP_REGEX = /\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]/g;
+
+function cleanSingleLyricLineText(rawLine: string): string {
+  return rawLine
+    .replace(/\[[^\]]*\]/g, " ")
+    .replace(
+      /\(\s*(?:x\s*\d+|\d+\s*x|repeat(?:\s+x?\d+)?|chorus|verse\s*\d*|pre-?chorus|bridge|intro|outro|hook|drop|instrumental|ad-?lib)\s*\)/gi,
+      " "
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** Counts lines containing valid `[MM:SS.xx]` / `[MM:SS]` LRC timestamp tags. */
+export function countLrcTimestampedLines(rawText: string): number {
+  if (!rawText || !rawText.trim()) return 0;
+  let count = 0;
+  const lines = rawText.replace(/\r\n/g, "\n").split("\n");
+  for (const raw of lines) {
+    LRC_TIMESTAMP_REGEX.lastIndex = 0;
+    let hasTag = false;
+    let match: RegExpExecArray | null;
+    while ((match = LRC_TIMESTAMP_REGEX.exec(raw)) !== null) {
+      const secs = Number(match[2]);
+      if (Number.isFinite(secs) && secs >= 0 && secs < 60) {
+        hasTag = true;
+        break;
+      }
+    }
+    if (hasTag && cleanSingleLyricLineText(raw).length > 0) {
+      count++;
+    }
+  }
+  return count;
+}
+
+/**
+ * Parses `[MM:SS.xx]` / `[MM:SS]` LRC-synced lyrics into exact vocal-timed KineticHits
+ * relative to `[windowStartMs, windowEndMs]`.
+ */
+export function parseLrcLyrics(
+  rawText: string,
+  windowStartMs = 0,
+  windowEndMs?: number,
+  options?: SplitLyricsOptions
+): KineticHit[] {
+  if (!rawText || !rawText.trim()) return [];
+  const rawLines = rawText.replace(/\r\n/g, "\n").split("\n");
+  const parsed: Array<{ absMs: number; text: string }> = [];
+
+  for (const raw of rawLines) {
+    LRC_TIMESTAMP_REGEX.lastIndex = 0;
+    const tagsMs: number[] = [];
+    let match: RegExpExecArray | null;
+    while ((match = LRC_TIMESTAMP_REGEX.exec(raw)) !== null) {
+      const mins = Number(match[1]);
+      const secs = Number(match[2]);
+      const fracRaw = match[3] ?? "";
+      if (!Number.isFinite(mins) || !Number.isFinite(secs) || secs < 0 || secs >= 60) continue;
+      const fracMs = fracRaw ? Math.round(Number(`0.${fracRaw}`) * 1000) : 0;
+      tagsMs.push(mins * 60_000 + secs * 1_000 + fracMs);
+    }
+    if (tagsMs.length === 0) continue;
+
+    const cleanText = cleanSingleLyricLineText(raw);
+    if (!cleanText) continue;
+
+    for (const absMs of tagsMs) {
+      parsed.push({ absMs, text: cleanText });
+    }
+  }
+
+  if (parsed.length === 0) return [];
+  parsed.sort((a, b) => a.absMs - b.absMs);
+
+  const winStart = Math.max(0, Math.round(windowStartMs));
+  const inferredEnd = Math.max(winStart + 2_000, parsed[parsed.length - 1].absMs + 3_000);
+  const winEnd =
+    typeof windowEndMs === "number" && Number.isFinite(windowEndMs) && windowEndMs > winStart
+      ? Math.round(windowEndMs)
+      : inferredEnd;
+  const windowDurMs = Math.max(200, winEnd - winStart);
+
+  const inWindow = parsed.filter((entry) => entry.absMs >= winStart && entry.absMs < winEnd);
+  if (inWindow.length === 0) return [];
+
+  const startsMs: number[] = [];
+  for (let i = 0; i < inWindow.length; i++) {
+    const rawRel = Math.max(0, inWindow[i].absMs - winStart);
+    const clampedRel =
+      i === 0
+        ? Math.min(windowDurMs - 200, rawRel)
+        : Math.min(windowDurMs - 200, Math.max(startsMs[i - 1] + 200, rawRel));
+    startsMs.push(clampedRel);
+  }
+
+  const dropRanges = options?.dropRangesMs ?? [];
+  const isInDropRange = (ms: number): boolean =>
+    dropRanges.some((r) => ms >= r.startMs && ms <= r.endMs);
+
+  const total = inWindow.length;
+  const hits: KineticHit[] = [];
+  let prevComp: KineticComposition | null = null;
+  let lastFlashMs = -DROP_FLASH_COOLDOWN_MS - 1;
+
+  for (let i = 0; i < total; i++) {
+    const startMs = startsMs[i];
+    const nextStart = i < total - 1 ? startsMs[i + 1] : windowDurMs;
+    const endMs = Math.min(windowDurMs, Math.max(startMs + 200, nextStart));
+
+    const inDrop = isInDropRange(startMs);
+    const baseOffset = inDrop ? 3 : 0;
+    let comp = KINETIC_COMPOSITIONS[(i + baseOffset) % KINETIC_COMPOSITIONS.length];
+    if (comp === prevComp) {
+      const idx = KINETIC_COMPOSITIONS.indexOf(comp);
+      comp = KINETIC_COMPOSITIONS[(idx + 1) % KINETIC_COMPOSITIONS.length];
+    }
+    prevComp = comp;
+
+    const isStrongHit = i > 0 && (inDrop ? i % 2 === 1 : i % 3 === 1);
+    const canFlash = startMs - lastFlashMs >= DROP_FLASH_COOLDOWN_MS;
+    const isDropFlash = isStrongHit && canFlash;
+    if (isDropFlash) {
+      lastFlashMs = startMs;
+    }
+
+    hits.push({
+      index: i,
+      total,
+      text: inWindow[i].text,
+      startMs,
+      endMs,
+      composition: comp,
+      accentWordIndex: chooseAccentWordIndex(inWindow[i].text),
+      isDropFlash,
+    });
+  }
+
+  return hits;
 }
 
 /**
@@ -197,12 +339,12 @@ export function splitLyricsToBeatHits(
   const startsMs: number[] = [];
   const beatIndexByHit: number[] = [];
 
-  if (validBeats.length >= 2 && total * MIN_KINETIC_HIT_MS <= safeWindowMs) {
+  if (validBeats.length >= 1 && total * MIN_KINETIC_HIT_MS <= safeWindowMs) {
     for (let i = 0; i < total; i++) {
       if (i === 0) {
-        const firstBeat = validBeats[0] <= 450 ? validBeats[0] : 0;
+        const firstBeat = validBeats[0] <= MAX_SNAP_DISTANCE_MS ? validBeats[0] : 0;
         startsMs.push(firstBeat);
-        beatIndexByHit.push(validBeats[0] <= 450 ? 0 : -1);
+        beatIndexByHit.push(validBeats[0] <= MAX_SNAP_DISTANCE_MS ? 0 : -1);
         continue;
       }
 
@@ -221,7 +363,7 @@ export function splitLyricsToBeatHits(
         const b = validBeats[bIdx];
         if (b < minStart || b > maxStart) continue;
         const diff = Math.abs(b - clampedIdeal);
-        if (diff < bestDiff) {
+        if (diff <= MAX_SNAP_DISTANCE_MS && diff < bestDiff) {
           bestDiff = diff;
           bestBeatMs = b;
           bestBeatIdx = bIdx;
@@ -234,8 +376,29 @@ export function splitLyricsToBeatHits(
   } else {
     const slotSpan = safeWindowMs / total;
     for (let i = 0; i < total; i++) {
-      startsMs.push(Math.round(i * slotSpan));
-      beatIndexByHit.push(-1);
+      const idealStart = Math.round(i * slotSpan);
+      let snapped = idealStart;
+      let snappedIdx = -1;
+      if (i > 0 && validBeats.length > 0) {
+        const prevStart = startsMs[i - 1];
+        const minStart = prevStart + 200;
+        const maxStart = Math.max(minStart, Math.round(safeWindowMs - (total - i) * 200));
+        const clampedIdeal = Math.max(minStart, Math.min(maxStart, idealStart));
+        let bestDiff = Infinity;
+        snapped = clampedIdeal;
+        for (let bIdx = 0; bIdx < validBeats.length; bIdx++) {
+          const b = validBeats[bIdx];
+          if (b < minStart || b > maxStart) continue;
+          const diff = Math.abs(b - clampedIdeal);
+          if (diff <= MAX_SNAP_DISTANCE_MS && diff < bestDiff) {
+            bestDiff = diff;
+            snapped = b;
+            snappedIdx = bIdx;
+          }
+        }
+      }
+      startsMs.push(snapped);
+      beatIndexByHit.push(snappedIdx);
     }
   }
 
@@ -247,10 +410,7 @@ export function splitLyricsToBeatHits(
   for (let i = 0; i < total; i++) {
     const startMs = startsMs[i];
     const nextStart = i < total - 1 ? startsMs[i + 1] : safeWindowMs;
-    const rawSpan = Math.max(200, nextStart - startMs);
-    const minPermitted = Math.min(MIN_KINETIC_HIT_MS, rawSpan);
-    const durMs = Math.max(minPermitted, Math.min(MAX_KINETIC_HIT_MS, rawSpan));
-    const endMs = Math.min(safeWindowMs, startMs + durMs);
+    const endMs = Math.min(safeWindowMs, Math.max(startMs + 200, nextStart));
 
     const bIdx = beatIndexByHit[i];
     const inDrop = isInDropRange(startMs);
@@ -468,7 +628,10 @@ export function buildKineticTimeline(input: BuildKineticTimelineInput): BuildKin
     }
   }
 
-  const hits = splitLyricsToBeatHits(input.rawLyrics, shiftedBeatsMs, durationMs, { dropRangesMs });
+  const hasLrcTimestamps = countLrcTimestampedLines(input.rawLyrics) >= 2;
+  const hits = hasLrcTimestamps
+    ? parseLrcLyrics(input.rawLyrics, windowStartMs, windowEndMs, { dropRangesMs })
+    : splitLyricsToBeatHits(input.rawLyrics, shiftedBeatsMs, durationMs, { dropRangesMs });
   const base =
     input.existingTimeline.tracks.length > 0
       ? input.existingTimeline

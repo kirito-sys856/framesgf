@@ -693,6 +693,11 @@ export default function App() {
       return { fileName: file.name, objectUrl: nextUrl };
     });
     setSongMuted(false);
+    setTimeline((prev) =>
+      prev.audioOffsetMs
+        ? { ...prev, revision: prev.revision + 1, audioOffsetMs: 0 }
+        : prev
+    );
   }, []);
 
   const handleClearSong = useCallback(() => {
@@ -1131,6 +1136,7 @@ export default function App() {
             onSavePlan={(plan) => setDirectorPlans((prev) => [plan, ...prev])}
             onDeletePlan={(id) => setDirectorPlans((prev) => prev.filter((p) => p.id !== id))}
             onLoadTimelineState={handleResetTimeline}
+            sessionSong={sessionSong}
             onAttachSongFile={handleAttachSongFile}
             onSetBackdropMeta={setBackdropMeta}
             onSetAspectRatio={setTimelineAspectRatio}

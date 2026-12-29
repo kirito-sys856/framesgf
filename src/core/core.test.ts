@@ -86,6 +86,11 @@ import {
 } from "./mediaKeywords";
 import { appendUnsplashUtm } from "../schemas/media";
 import { createUnsplashRateLimiter } from "../../server/routes/media";
+import {
+  normalizeLrclibRecord,
+  parseArtistTrackQuery,
+  rankLyricsMatches,
+} from "../../server/routes/lyrics";
 import { collectExportSfxCues, dbToLinearGain } from "./sfxAudioMath";
 import {
   BUILTIN_BUNDLES,
@@ -97,10 +102,12 @@ import { buildRawAutoEditTimeline } from "./rawAutoEdit";
 import {
   DROP_FLASH_COOLDOWN_MS,
   KINETIC_COMPOSITIONS,
+  MAX_SNAP_DISTANCE_MS,
   buildKineticTimeline,
   cleanKineticLyricsLines,
   computeDropFlashPolarity,
   formatKineticIndexStamp,
+  parseLrcLyrics,
   splitLyricsToBeatHits,
 } from "./kineticEngine";
 import type { TimelinePatch, TimelineState } from "../schemas/timeline";
@@ -2139,5 +2146,157 @@ test("buildKineticTimeline works with empty Vault, respects locked tracks, and s
     assert.equal(redone.nextState.tracks.find((t) => t.id === "trk_video")?.clips.length, 0);
   }
 });
+
+test("splitLyricsToBeatHits eliminates dead blank screens across sparse beat gaps and detectBeatMarkersMs preserves verse peaks", () => {
+  assert.equal(MAX_SNAP_DISTANCE_MS, 450);
+  const sparseLyrics = [
+    "Echoes in the dark",
+    "Shadows on the glass",
+    "Waiting for the dawn",
+    "Hold on until dawn",
+    "Lights begin to fade",
+    "Hear the thunder roll",
+    "Running through the rain",
+    "Never letting go",
+  ].join("\n");
+
+  // 11.5s sparse hole between 3500ms and 15000ms must NEVER produce a blank hole
+  const sparseBeats = [0, 3_500, 15_000, 16_500, 29_000];
+  const hits = splitLyricsToBeatHits(sparseLyrics, sparseBeats, 30_000);
+  assert.equal(hits.length, 8);
+  assert.equal(hits[0].startMs, 0);
+  assert.equal(hits[hits.length - 1].endMs, 30_000);
+
+  for (let i = 1; i < hits.length; i++) {
+    const gap = hits[i].startMs - hits[i - 1].endMs;
+    assert.ok(gap >= 0 && gap <= 100, `Expected <= 100ms gap between hits ${i - 1} and ${i}, got ${gap}ms`);
+  }
+
+  // Bucketed beat detection preserves quieter early-verse peaks even when chorus (30-45s) has stronger peaks
+  const envelopeHz = 10;
+  const totalSec = 60;
+  const env = new Array(totalSec * envelopeHz).fill(0.05);
+  for (let t = 2; t < 14; t += 1) env[t * envelopeHz] = 0.36; // quieter verse in 0..15s
+  for (let t = 30; t < 44; t += 0.5) env[Math.round(t * envelopeHz)] = 0.98; // loud chorus in 30..45s
+  const markers = detectBeatMarkersMs(env, envelopeHz, 60_000, 350, 12);
+  const earlyVerseMarkers = markers.filter((m) => m < 15_000);
+  assert.ok(
+    earlyVerseMarkers.length >= 2,
+    `Expected >= 2 beat markers preserved in quieter 0-15s bucket, got ${earlyVerseMarkers.length}`
+  );
+});
+
+test("parseLrcLyrics parses [MM:SS.xx] tags relative to viral window and buildKineticTimeline prefers LRC over beat grid", () => {
+  const lrc = [
+    "[00:12.00] Before viral window ignored",
+    "[Verse 1]",
+    "[00:46.20] Reflections in the water",
+    "[Chorus]",
+    "[00:49.50] Fading in the dark",
+    "[00:54.00] Still standing in the rain",
+    "[01:18.00] After window ignored",
+  ].join("\n");
+
+  const hits = parseLrcLyrics(lrc, 45_000, 75_000);
+  assert.equal(hits.length, 3);
+  assert.equal(hits[0].text, "Reflections in the water");
+  assert.equal(hits[0].startMs, 1_200);
+  assert.equal(hits[0].endMs, 4_500);
+  assert.equal(hits[1].text, "Fading in the dark");
+  assert.equal(hits[1].startMs, 4_500);
+  assert.equal(hits[1].endMs, 9_000);
+  assert.equal(hits[2].text, "Still standing in the rain");
+  assert.equal(hits[2].startMs, 9_000);
+  assert.equal(hits[2].endMs, 30_000);
+
+  const existing = createDefaultTimelineState(15_000);
+  const profile = {
+    fileName: "Reflections.mp3",
+    durationMs: 120_000,
+    estimatedBpm: 118,
+    bpmConfidence: 0.85,
+    beatMarkersMs: [45_000, 47_000, 50_000],
+    energyBuckets: new Array(120).fill(0.5),
+    sections: [{ id: "sec_1", role: "drop" as const, startMs: 45_000, endMs: 75_000, avgEnergy: 0.85 }],
+  };
+  const built = buildKineticTimeline({
+    existingTimeline: existing,
+    audioProfile: profile,
+    rawLyrics: lrc,
+    userBundles: [],
+    userTemplates: [],
+    windowStartMs: 45_000,
+    windowEndMs: 75_000,
+  });
+  assert.equal(built.hits.length, 3);
+  assert.equal(built.hits[0].startMs, 1_200);
+  assert.equal(built.timeline.audioOffsetMs, 45_000);
+});
+
+test("computeEditorialFontSizePx scales 9:16 drop-flash text strictly larger than normal hits", () => {
+  const normalSize = computeEditorialFontSizePx(720, 1280, 0.072, "verse", false);
+  const dropFlashSize = computeEditorialFontSizePx(720, 1280, 0.082, "drop", true);
+  assert.ok(
+    dropFlashSize > normalSize,
+    `Expected drop-flash size (${dropFlashSize}px) > normal size (${normalSize}px)`
+  );
+});
+
+test("LRCLIB lyrics helpers parse Artist - Track queries, normalize records, and rank synced matches first by duration", () => {
+  assert.deepEqual(parseArtistTrackQuery("The Neighbourhood - Reflections"), {
+    artist: "The Neighbourhood",
+    track: "Reflections",
+  });
+  assert.deepEqual(parseArtistTrackQuery("Reflections Only"), {});
+
+  // Instrumental or empty records are omitted cleanly
+  assert.equal(
+    normalizeLrclibRecord({ id: 1, trackName: "Beat", artistName: "Prod", instrumental: true, syncedLyrics: "[00:01.00] hi" }),
+    null
+  );
+  assert.equal(normalizeLrclibRecord({ id: 2, trackName: "Empty", artistName: "Artist" }), null);
+
+  const ranked = rankLyricsMatches(
+    [
+      {
+        id: 10,
+        trackName: "Reflections",
+        artistName: "The Neighbourhood",
+        albumName: "Hard To Imagine",
+        duration: 244,
+        plainLyrics: "Reflections in the water",
+      },
+      {
+        id: 11,
+        trackName: "Reflections",
+        artistName: "The Neighbourhood",
+        albumName: "Acoustic",
+        duration: 185,
+        syncedLyrics: "[00:10.00] Acoustic version",
+      },
+      {
+        id: 12,
+        trackName: "Reflections",
+        artistName: "The Neighbourhood",
+        albumName: "Hard To Imagine",
+        duration: 245,
+        syncedLyrics: "[00:12.30] Where have you been",
+        plainLyrics: "Where have you been",
+      },
+    ],
+    244
+  );
+
+  assert.equal(ranked.length, 3);
+  // Synced matches come before plain-only matches, and closest duration (245 vs 244) wins
+  assert.equal(ranked[0].id, 12);
+  assert.equal(ranked[0].hasSynced, true);
+  assert.equal(ranked[1].id, 11);
+  assert.equal(ranked[1].hasSynced, true);
+  assert.equal(ranked[2].id, 10);
+  assert.equal(ranked[2].hasSynced, false);
+});
+
+
 
 

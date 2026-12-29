@@ -9,7 +9,7 @@ import type {
 export const MIN_BPM = 60;
 export const MAX_BPM = 180;
 export const MIN_BEAT_GAP_MS = 350;
-export const MAX_BEAT_MARKERS = 60;
+export const MAX_BEAT_MARKERS = 120;
 
 /**
  * Strips download-site noise, video/lyric labels, extensions, underscores,
@@ -340,7 +340,8 @@ export function estimateBpmFromOnsets(
 }
 
 /**
- * Picks top onset peaks spaced at least `minGapMs` apart, capped at `maxMarkers`, sorted by time.
+ * Picks top onset peaks distributed across ~15s time buckets (so quieter verses are never starved
+ * by louder chorus peaks), spaced at least `minGapMs` apart, capped at `maxMarkers`, sorted by time.
  */
 export function detectBeatMarkersMs(
   onsetEnvelope: number[],
@@ -349,7 +350,7 @@ export function detectBeatMarkersMs(
   minGapMs = MIN_BEAT_GAP_MS,
   maxMarkers = MAX_BEAT_MARKERS
 ): number[] {
-  if (onsetEnvelope.length < 3 || envelopeHz <= 0 || durationMs <= 0) return [];
+  if (onsetEnvelope.length < 3 || envelopeHz <= 0 || durationMs <= 0 || maxMarkers <= 0) return [];
 
   const mean = onsetEnvelope.reduce((a, b) => a + b, 0) / onsetEnvelope.length;
   const threshold = Math.max(0.18, mean * 1.35);
@@ -365,14 +366,42 @@ export function detectBeatMarkersMs(
     }
   }
 
-  // Prefer strongest peaks while enforcing >= minGapMs spacing
-  peaks.sort((a, b) => b.score - a.score);
-  const selected: number[] = [];
+  // Bucket peaks per ~15s window so quiet verses retain beats, then backfill remaining quota globally
+  const BUCKET_MS = 15_000;
+  const bucketCount = Math.max(1, Math.ceil(durationMs / BUCKET_MS));
+  const buckets: Array<Array<{ tMs: number; score: number }>> = Array.from(
+    { length: bucketCount },
+    () => []
+  );
   for (const peak of peaks) {
-    if (selected.length >= maxMarkers) break;
-    const tooClose = selected.some((existing) => Math.abs(existing - peak.tMs) < minGapMs);
-    if (!tooClose) {
-      selected.push(peak.tMs);
+    const bIdx = Math.min(bucketCount - 1, Math.max(0, Math.floor(peak.tMs / BUCKET_MS)));
+    buckets[bIdx].push(peak);
+  }
+
+  const selected: number[] = [];
+  const perBucketQuota = Math.max(3, Math.floor(maxMarkers / bucketCount));
+
+  for (const bucketPeaks of buckets) {
+    bucketPeaks.sort((a, b) => b.score - a.score);
+    let pickedInBucket = 0;
+    for (const peak of bucketPeaks) {
+      if (selected.length >= maxMarkers || pickedInBucket >= perBucketQuota) break;
+      const tooClose = selected.some((existing) => Math.abs(existing - peak.tMs) < minGapMs);
+      if (!tooClose) {
+        selected.push(peak.tMs);
+        pickedInBucket++;
+      }
+    }
+  }
+
+  if (selected.length < maxMarkers) {
+    peaks.sort((a, b) => b.score - a.score);
+    for (const peak of peaks) {
+      if (selected.length >= maxMarkers) break;
+      const tooClose = selected.some((existing) => Math.abs(existing - peak.tMs) < minGapMs);
+      if (!tooClose) {
+        selected.push(peak.tMs);
+      }
     }
   }
 

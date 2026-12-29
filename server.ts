@@ -8,6 +8,7 @@ import { handleAnalyzeVideo } from "./server/routes/analyze.ts";
 import { handleEditorPatch } from "./server/routes/editorChat.ts";
 import { handleGenerateReelPack, handleYtToSkill } from "./server/routes/growth.ts";
 import { handleDirectorPlan } from "./server/routes/director.ts";
+import { handleLyricsSearch } from "./server/routes/lyrics.ts";
 import {
   handleMediaProxy,
   handleMediaSearch,
@@ -65,6 +66,10 @@ async function startServer() {
 
   app.post("/api/media/unsplash/download", (req, res) => {
     void handleUnsplashDownload(req, res);
+  });
+
+  app.get("/api/lyrics/search", (req, res) => {
+    void handleLyricsSearch(req, res);
   });
 
   if (isProduction) {

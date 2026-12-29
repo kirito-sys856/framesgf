@@ -413,3 +413,53 @@ export async function triggerUnsplashDownload(downloadLocation?: string): Promis
   }
 }
 
+export interface LyricsSearchMatch {
+  id: number;
+  trackName: string;
+  artistName: string;
+  albumName: string;
+  durationSec: number;
+  hasSynced: boolean;
+  syncedLyrics: string | null;
+  plainLyrics: string | null;
+}
+
+export interface LyricsSearchResponse {
+  matches: LyricsSearchMatch[];
+  cached?: boolean;
+  error?: string;
+  message?: string;
+}
+
+export async function searchSyncedLyrics(input: {
+  q?: string;
+  artist?: string;
+  track?: string;
+  durationSec?: number;
+}): Promise<LyricsSearchResponse> {
+  const params = new URLSearchParams();
+  if (input.q?.trim()) params.set("q", input.q.trim());
+  if (input.artist?.trim()) params.set("artist", input.artist.trim());
+  if (input.track?.trim()) params.set("track", input.track.trim());
+  if (typeof input.durationSec === "number" && Number.isFinite(input.durationSec) && input.durationSec > 0) {
+    params.set("durationSec", String(Math.round(input.durationSec)));
+  }
+
+  const res = await fetchWithTimeout(`/api/lyrics/search?${params.toString()}`, { method: "GET" }, 12_000);
+  const data = (await res.json().catch(() => ({}))) as Partial<LyricsSearchResponse>;
+
+  if (!res.ok) {
+    throw new ApiError(
+      data.message || `Synced lyrics search failed (HTTP ${res.status}).`,
+      res.status,
+      data.error
+    );
+  }
+
+  return {
+    matches: Array.isArray(data.matches) ? data.matches : [],
+    cached: Boolean(data.cached),
+  };
+}
+
+

@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -8,6 +8,10 @@ import {
   Image as ImageIcon,
   Loader2,
   Music,
+  Pause,
+  Play,
+  RotateCcw,
+  Search,
   Sparkles,
   Trash2,
   Upload,
@@ -31,8 +35,8 @@ import {
 import { buildRawAutoEditTimeline } from "../../core/rawAutoEdit.ts";
 import { buildKineticTimeline } from "../../core/kineticEngine.ts";
 import type { PreviewBackdropMeta } from "../timeline/TimelinePreview.tsx";
-import { requestDirectorPlan } from "../../services/apiClient.ts";
-import type { AnalyzeModelOption } from "../../services/apiClient.ts";
+import { requestDirectorPlan, searchSyncedLyrics } from "../../services/apiClient.ts";
+import type { AnalyzeModelOption, LyricsSearchMatch } from "../../services/apiClient.ts";
 import type {
   AudioSongProfile,
   SavedDirectorPlan,
@@ -66,6 +70,7 @@ interface SongDirectorViewProps {
     nextState: TimelineState,
     options?: { preserveSong?: boolean; pushUndo?: boolean }
   ) => void;
+  sessionSong?: { fileName: string; objectUrl: string } | null;
   onAttachSongFile: (file: File) => void;
   onSetBackdropMeta: (meta: PreviewBackdropMeta | null) => void;
   onSetAspectRatio?: (ratio: AspectRatio) => void;
@@ -127,6 +132,7 @@ export function SongDirectorView({
   onSavePlan,
   onDeletePlan,
   onLoadTimelineState,
+  sessionSong = null,
   onAttachSongFile,
   onSetBackdropMeta,
   onSetAspectRatio,
@@ -135,6 +141,7 @@ export function SongDirectorView({
 }: SongDirectorViewProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const rawFilesInputRef = useRef<HTMLInputElement | null>(null);
+  const tapAudioRef = useRef<HTMLAudioElement | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [rawDragOver, setRawDragOver] = useState(false);
   const [analyzingAudio, setAnalyzingAudio] = useState(false);
@@ -167,6 +174,189 @@ export function SongDirectorView({
   const [confirmLoadOpen, setConfirmLoadOpen] = useState<false | "blueprint" | "raw" | "kinetic">(false);
   const [loadedNotice, setLoadedNotice] = useState<string | null>(null);
 
+  // Auto-Fetch Synced Lyrics (LRCLIB) state
+  const [lyricsQuery, setLyricsQuery] = useState("");
+  const [lyricsQueryEdited, setLyricsQueryEdited] = useState(false);
+  const [fetchingLyrics, setFetchingLyrics] = useState(false);
+  const [lyricsMatches, setLyricsMatches] = useState<LyricsSearchMatch[]>([]);
+  const [selectedLyricsId, setSelectedLyricsId] = useState<number | null>(null);
+  const [lyricsFetchStatus, setLyricsFetchStatus] = useState<{
+    kind: "synced" | "plain" | "miss" | "error";
+    text: string;
+  } | null>(null);
+
+  // Lightweight Tap-to-Sync state for exact [MM:SS.xx] vocal timing
+  const [tapSyncOpen, setTapSyncOpen] = useState(false);
+  const [tapPlaying, setTapPlaying] = useState(false);
+  const [tapClockMs, setTapClockMs] = useState(0);
+  const [tapCursor, setTapCursor] = useState(0);
+  const tapFallbackRef = useRef<{ startedAt: number; baseMs: number } | null>(null);
+
+  const tapLinesMeta = useMemo(() => {
+    const rawLines = lyrics.replace(/\r\n/g, "\n").split("\n");
+    const nonEmpty: Array<{ rawIndex: number; plain: string }> = [];
+    for (let i = 0; i < rawLines.length; i++) {
+      const stripped = rawLines[i]
+        .replace(/^\s*(?:\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]\s*)+/, "")
+        .replace(/\[[^\]]*\]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (stripped.length > 0) {
+        nonEmpty.push({ rawIndex: i, plain: stripped });
+      }
+    }
+    return { rawLines, nonEmpty };
+  }, [lyrics]);
+
+  const formatLrcTag = (ms: number): string => {
+    const safe = Math.max(0, Math.round(ms));
+    const mins = Math.floor(safe / 60_000);
+    const secs = Math.floor((safe % 60_000) / 1000);
+    const cs = Math.floor((safe % 1000) / 10);
+    return `[${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${String(cs).padStart(2, "0")}]`;
+  };
+
+  const stopTapPlayback = useCallback(() => {
+    setTapPlaying(false);
+    tapFallbackRef.current = null;
+    const audio = tapAudioRef.current;
+    if (audio && !audio.paused) {
+      audio.pause();
+    }
+  }, []);
+
+  const getCurrentTapTimeMs = useCallback((): number => {
+    const audio = tapAudioRef.current;
+    if (sessionSong?.objectUrl && audio && Number.isFinite(audio.currentTime)) {
+      return Math.round(audio.currentTime * 1000);
+    }
+    if (tapPlaying && tapFallbackRef.current) {
+      const winStart = audioProfile ? windowStartMs : 0;
+      return Math.round(winStart + (tapFallbackRef.current.baseMs - winStart) + (performance.now() - tapFallbackRef.current.startedAt));
+    }
+    return tapClockMs;
+  }, [sessionSong?.objectUrl, tapPlaying, tapClockMs, audioProfile, windowStartMs]);
+
+  const handleMarkTapLine = useCallback(() => {
+    if (!tapSyncOpen) return;
+    if (tapCursor >= tapLinesMeta.nonEmpty.length) return;
+    const target = tapLinesMeta.nonEmpty[tapCursor];
+    const nowMs = getCurrentTapTimeMs();
+    const tag = formatLrcTag(nowMs);
+    setLyrics((prev) => {
+      const nextLines = prev.replace(/\r\n/g, "\n").split("\n");
+      const currentRaw = nextLines[target.rawIndex] ?? target.plain;
+      const withoutExistingTag = currentRaw.replace(/^\s*(?:\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]\s*)+/, "").trim();
+      nextLines[target.rawIndex] = `${tag} ${withoutExistingTag || target.plain}`;
+      return nextLines.join("\n");
+    });
+    setTapClockMs(nowMs);
+    setTapCursor((c) => Math.min(tapLinesMeta.nonEmpty.length, c + 1));
+  }, [tapSyncOpen, tapCursor, tapLinesMeta.nonEmpty, getCurrentTapTimeMs]);
+
+  const handleStartOrToggleTapPlay = useCallback(() => {
+    const winStart = audioProfile ? windowStartMs : 0;
+    const winEnd = audioProfile
+      ? windowEndMs
+      : Math.max(2_000, typeof targetDuration === "number" ? targetDuration : 30_000);
+    const audio = tapAudioRef.current;
+
+    if (tapPlaying) {
+      setTapClockMs(getCurrentTapTimeMs());
+      stopTapPlayback();
+      return;
+    }
+
+    const resumeFrom = tapClockMs >= winStart && tapClockMs < winEnd - 150 ? tapClockMs : winStart;
+    if (sessionSong?.objectUrl && audio) {
+      try {
+        audio.currentTime = resumeFrom / 1000;
+      } catch {
+        // Ignore seek before metadata
+      }
+      void audio.play().catch(() => {});
+    } else {
+      tapFallbackRef.current = { startedAt: performance.now(), baseMs: resumeFrom };
+    }
+    setTapClockMs(resumeFrom);
+    setTapPlaying(true);
+  }, [audioProfile, windowStartMs, windowEndMs, targetDuration, tapPlaying, tapClockMs, sessionSong?.objectUrl, getCurrentTapTimeMs, stopTapPlayback]);
+
+  const handleRestartTapSync = useCallback(() => {
+    const winStart = audioProfile ? windowStartMs : 0;
+    setTapCursor(0);
+    setTapClockMs(winStart);
+    const audio = tapAudioRef.current;
+    if (sessionSong?.objectUrl && audio) {
+      try {
+        audio.currentTime = winStart / 1000;
+      } catch {
+        // Ignore seek error
+      }
+      void audio.play().catch(() => {});
+    } else {
+      tapFallbackRef.current = { startedAt: performance.now(), baseMs: winStart };
+    }
+    setTapPlaying(true);
+  }, [audioProfile, windowStartMs, sessionSong?.objectUrl]);
+
+  useEffect(() => {
+    if (!tapSyncOpen || renderMode !== "pure-kinetic") {
+      stopTapPlayback();
+    }
+  }, [tapSyncOpen, renderMode, stopTapPlayback]);
+
+  useEffect(() => {
+    if (!tapSyncOpen || !tapPlaying) return;
+    const winStart = audioProfile ? windowStartMs : 0;
+    const winEnd = audioProfile
+      ? windowEndMs
+      : Math.max(2_000, typeof targetDuration === "number" ? targetDuration : 30_000);
+
+    const id = window.setInterval(() => {
+      const audio = tapAudioRef.current;
+      let curMs = winStart;
+      if (sessionSong?.objectUrl && audio) {
+        curMs = Math.round(audio.currentTime * 1000);
+        if (audio.ended || curMs >= winEnd) {
+          setTapClockMs(winEnd);
+          stopTapPlayback();
+          return;
+        }
+      } else if (tapFallbackRef.current) {
+        curMs = Math.round(tapFallbackRef.current.baseMs + (performance.now() - tapFallbackRef.current.startedAt));
+        if (curMs >= winEnd) {
+          setTapClockMs(winEnd);
+          stopTapPlayback();
+          return;
+        }
+      }
+      setTapClockMs(curMs);
+    }, 50);
+
+    return () => window.clearInterval(id);
+  }, [tapSyncOpen, tapPlaying, audioProfile, windowStartMs, windowEndMs, targetDuration, sessionSong?.objectUrl, stopTapPlayback]);
+
+  useEffect(() => {
+    if (!tapSyncOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code !== "Space" && e.key !== " ") return;
+      const targetEl = e.target as HTMLElement | null;
+      if (targetEl && (targetEl.tagName === "INPUT" || targetEl.tagName === "SELECT")) return;
+      e.preventDefault();
+      handleMarkTapLine();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [tapSyncOpen, handleMarkTapLine]);
+
+  useEffect(() => {
+    return () => {
+      const audio = tapAudioRef.current;
+      if (audio && !audio.paused) audio.pause();
+    };
+  }, []);
+
   const effectiveBundles = useMemo(() => mergeBundlesWithBuiltins(bundles), [bundles]);
   const effectiveTemplates = useMemo(() => mergeTemplatesWithBuiltins(templates), [templates]);
   const resolvedUserBundles = useMemo(
@@ -179,9 +369,78 @@ export function SongDirectorView({
   );
 
   const cleanedTitle = useMemo(
-    () => (audioProfile ? cleanSongTitle(audioProfile.fileName) : ""),
-    [audioProfile]
+    () =>
+      audioProfile
+        ? cleanSongTitle(audioProfile.fileName)
+        : sessionSong?.fileName
+          ? cleanSongTitle(sessionSong.fileName)
+          : "",
+    [audioProfile, sessionSong?.fileName]
   );
+
+  useEffect(() => {
+    if (cleanedTitle && !lyricsQueryEdited) {
+      setLyricsQuery(cleanedTitle);
+    }
+  }, [cleanedTitle, lyricsQueryEdited]);
+
+  const applyLyricsMatch = useCallback((match: LyricsSearchMatch) => {
+    setSelectedLyricsId(match.id);
+    if (match.syncedLyrics) {
+      setLyrics(match.syncedLyrics);
+      setLyricsFetchStatus({
+        kind: "synced",
+        text: `Synced lyrics loaded · ${match.artistName} — ${match.trackName}`,
+      });
+    } else if (match.plainLyrics) {
+      setLyrics(match.plainLyrics);
+      setLyricsFetchStatus({
+        kind: "plain",
+        text: `No synced match found — loaded plain lyrics for ${match.artistName} — ${match.trackName} (use Tap to Sync or edit)`,
+      });
+    }
+  }, []);
+
+  const handleFetchSyncedLyrics = async () => {
+    const query = lyricsQuery.trim() || cleanedTitle;
+    if (!query || fetchingLyrics) return;
+    setFetchingLyrics(true);
+    setLyricsFetchStatus(null);
+    setLyricsMatches([]);
+    setSelectedLyricsId(null);
+    try {
+      const durSec = audioProfile ? Math.round(audioProfile.durationMs / 1000) : undefined;
+      const resp = await searchSyncedLyrics({
+        q: query,
+        durationSec: durSec && durSec > 0 ? durSec : undefined,
+      });
+      const matches = resp.matches.slice(0, 6);
+      setLyricsMatches(matches);
+      if (matches.length === 0) {
+        setLyricsFetchStatus({
+          kind: "miss",
+          text: "No synced match found — paste lyrics or use Tap to Sync",
+        });
+        return;
+      }
+      const best = matches[0];
+      if (best.hasSynced && best.syncedLyrics) {
+        applyLyricsMatch(best);
+      } else {
+        setLyricsFetchStatus({
+          kind: "plain",
+          text: "No synced match found — paste lyrics or use Tap to Sync",
+        });
+      }
+    } catch (err: unknown) {
+      setLyricsFetchStatus({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Could not fetch synced lyrics — paste lyrics or use Tap to Sync.",
+      });
+    } finally {
+      setFetchingLyrics(false);
+    }
+  };
 
   const applyAutoWindow = (profile: AudioSongProfile, dur: TargetReelDuration) => {
     const requestedMs = dur === "full" ? profile.durationMs : dur;
@@ -247,6 +506,11 @@ export function SongDirectorView({
       const profile = await analyzeLocalAudioFile(file);
       onAttachSongFile(file);
       setAudioProfile(profile);
+      setLyricsQuery(cleanSongTitle(profile.fileName));
+      setLyricsQueryEdited(false);
+      setLyricsMatches([]);
+      setSelectedLyricsId(null);
+      setLyricsFetchStatus(null);
       applyAutoWindow(profile, targetDuration);
       setSelectedBundleId(null);
     } catch (err: unknown) {
@@ -1049,6 +1313,127 @@ export function SongDirectorView({
                   {lyrics.length}/8000
                 </span>
               </div>
+
+              {/* 1-click LRCLIB Synced Lyrics Auto-Fetch */}
+              <div className="mt-1.5 space-y-2 rounded-md border border-[#242B35] bg-[#0B0D10] p-2.5">
+                <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center">
+                  <div className="relative flex-1">
+                    <Search
+                      className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#6C7684]"
+                      aria-hidden="true"
+                    />
+                    <input
+                      type="text"
+                      aria-label="Song query for synced lyrics lookup"
+                      value={lyricsQuery}
+                      onChange={(e) => {
+                        setLyricsQuery(e.target.value);
+                        setLyricsQueryEdited(true);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void handleFetchSyncedLyrics();
+                        }
+                      }}
+                      placeholder="Artist - Track (auto-filled from song filename)…"
+                      className="w-full rounded border border-[#242B35] bg-[#12161B] py-1.5 pl-8 pr-2.5 text-xs text-[#EEF1F5] placeholder:text-[#6C7684] focus:border-[#E5A93C] focus:outline-none"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    disabled={fetchingLyrics || (!lyricsQuery.trim() && !cleanedTitle)}
+                    onClick={() => void handleFetchSyncedLyrics()}
+                    className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded border border-[#E5A93C]/60 bg-[#1A150D] px-3 py-1.5 text-[11px] font-medium text-[#FDE68A] transition-colors hover:border-[#E5A93C] hover:bg-[#271F12] disabled:cursor-not-allowed disabled:border-[#242B35] disabled:bg-[#12161B] disabled:text-[#6C7684]"
+                  >
+                    {fetchingLyrics ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                        Fetching…
+                      </>
+                    ) : (
+                      <>
+                        <Music className="h-3.5 w-3.5" aria-hidden="true" />
+                        Auto-Fetch Synced Lyrics
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                {lyricsFetchStatus && (
+                  <div
+                    role="status"
+                    className={`flex items-center gap-1.5 rounded px-2 py-1 text-[11px] ${
+                      lyricsFetchStatus.kind === "synced"
+                        ? "border border-[#1F4A3B] bg-[#101C18] text-[#86EFAC]"
+                        : lyricsFetchStatus.kind === "error"
+                          ? "border border-[#5B2929] bg-[#1E1212] text-[#FCA5A5]"
+                          : "border border-[#3B321F] bg-[#1A1610] text-[#FCD34D]"
+                    }`}
+                  >
+                    {lyricsFetchStatus.kind === "synced" ? (
+                      <Check className="h-3 w-3 shrink-0" aria-hidden="true" />
+                    ) : (
+                      <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                    )}
+                    <span className="truncate">{lyricsFetchStatus.text}</span>
+                  </div>
+                )}
+
+                {lyricsMatches.length > 1 ||
+                (lyricsMatches.length === 1 && !lyricsMatches[0].hasSynced) ? (
+                  <div className="space-y-1">
+                    <p className="text-[10px] text-[#6C7684]">
+                      {lyricsMatches.length > 1
+                        ? "Select matching recording:"
+                        : "Plain lyrics match available (click to load for Tap to Sync):"}
+                    </p>
+                    <div className="max-h-32 space-y-1 overflow-y-auto pr-0.5">
+                      {lyricsMatches.map((m) => {
+                        const active = selectedLyricsId === m.id;
+                        const durLabel =
+                          m.durationSec > 0
+                            ? `${Math.floor(m.durationSec / 60)}:${String(m.durationSec % 60).padStart(2, "0")}`
+                            : "";
+                        return (
+                          <button
+                            key={`${m.id}_${m.artistName}_${m.trackName}`}
+                            type="button"
+                            onClick={() => applyLyricsMatch(m)}
+                            className={`flex w-full items-center justify-between gap-2 rounded border px-2 py-1 text-left text-[11px] transition-colors ${
+                              active
+                                ? "border-[#E5A93C] bg-[#1A150D] text-[#EEF1F5]"
+                                : "border-[#1E242D] bg-[#12161B] text-[#CBD5E1] hover:border-[#3A4352]"
+                            }`}
+                          >
+                            <span className="min-w-0 truncate">
+                              <strong className="font-medium text-[#EEF1F5]">{m.artistName}</strong>
+                              {" — "}
+                              <span>{m.trackName}</span>
+                              {m.albumName ? (
+                                <span className="text-[#6C7684]"> · {m.albumName}</span>
+                              ) : null}
+                            </span>
+                            <span className="flex shrink-0 items-center gap-1.5 font-mono text-[10px]">
+                              {durLabel && <span className="text-[#6C7684]">{durLabel}</span>}
+                              <span
+                                className={`rounded px-1.5 py-0.5 ${
+                                  m.hasSynced
+                                    ? "border border-[#1F4A3B] bg-[#101C18] text-[#86EFAC]"
+                                    : "border border-[#2A3340] bg-[#0B0D10] text-[#9AA4B2]"
+                                }`}
+                              >
+                                {m.hasSynced ? "Synced" : "Plain"}
+                              </span>
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+
               <textarea
                 id="director-lyrics"
                 rows={renderMode === "pure-kinetic" ? 5 : 4}
@@ -1057,15 +1442,107 @@ export function SongDirectorView({
                 onChange={(e) => setLyrics(e.target.value)}
                 placeholder={
                   renderMode === "pure-kinetic"
-                    ? "Paste real song lyrics — lines split into 1–4 word beat-synced hits (0 stock photos)…"
+                    ? "Paste plain or [MM:SS.xx] LRC lyrics — lines split into 1–4 word beat hits (or follow exact LRC vocal timestamps)…"
                     : "Paste lyrics to align on-screen text cues with each section…"
                 }
-                className="mt-1 w-full rounded-md border border-[#2A3340] bg-[#0B0D10] px-3 py-2 text-xs leading-relaxed text-[#EEF1F5] placeholder:text-[#6C7684] focus:border-[#E5A93C] focus:outline-none"
+                className="mt-2 w-full rounded-md border border-[#2A3340] bg-[#0B0D10] px-3 py-2 text-xs leading-relaxed text-[#EEF1F5] placeholder:text-[#6C7684] focus:border-[#E5A93C] focus:outline-none"
               />
               {renderMode === "pure-kinetic" && (
-                <p className="mt-1 text-[11px] text-[#9AA4B2]">
-                  Each line splits into 1–4 word beat hits with 5 alternating editorial layouts + drop flashes · 0 stock photos · 0 API calls.
-                </p>
+                <div className="mt-2 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-[11px] text-[#9AA4B2]">
+                      Supports plain lyrics OR <code className="font-mono text-[#CBD5E1]">[MM:SS.xx]</code> LRC timestamps · 0 API calls.
+                    </p>
+                    <button
+                      type="button"
+                      disabled={!lyrics.trim()}
+                      onClick={() => {
+                        if (!tapSyncOpen) {
+                          const winStart = audioProfile ? windowStartMs : 0;
+                          setTapCursor(0);
+                          setTapClockMs(winStart);
+                          setTapSyncOpen(true);
+                        } else {
+                          stopTapPlayback();
+                          setTapSyncOpen(false);
+                        }
+                      }}
+                      className={`rounded border px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-40 ${
+                        tapSyncOpen
+                          ? "border-[#E5A93C] bg-[#2D2414] text-[#FDE68A]"
+                          : "border-[#2A3340] bg-[#0B0D10] text-[#CBD5E1] hover:border-[#E5A93C] hover:text-[#FDE68A]"
+                      }`}
+                    >
+                      {tapSyncOpen ? "Close Tap to Sync" : "Tap to Sync"}
+                    </button>
+                  </div>
+
+                  {tapSyncOpen && (
+                    <div
+                      aria-label="Tap to Sync lyrics recorder"
+                      className="space-y-2.5 rounded-md border border-[#E5A93C]/50 bg-[#0B0D10] p-3"
+                    >
+                      {sessionSong?.objectUrl && (
+                        <audio ref={tapAudioRef} src={sessionSong.objectUrl} preload="auto" />
+                      )}
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        <span className="font-mono text-[#E5A93C] tabular-nums">
+                          {formatLrcTag(tapClockMs)} · Marked {Math.min(tapCursor, tapLinesMeta.nonEmpty.length)} / {tapLinesMeta.nonEmpty.length}
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={handleStartOrToggleTapPlay}
+                            className="inline-flex items-center gap-1 rounded border border-[#2A3340] bg-[#12161B] px-2 py-1 text-[11px] text-[#EEF1F5] hover:border-[#E5A93C]"
+                          >
+                            {tapPlaying ? (
+                              <>
+                                <Pause className="h-3 w-3 text-[#E5A93C]" aria-hidden="true" />
+                                Pause
+                              </>
+                            ) : (
+                              <>
+                                <Play className="h-3 w-3 text-[#E5A93C]" aria-hidden="true" />
+                                Play Window
+                              </>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleRestartTapSync}
+                            className="inline-flex items-center gap-1 rounded border border-[#2A3340] bg-[#12161B] px-2 py-1 text-[11px] text-[#9AA4B2] hover:text-[#EEF1F5]"
+                          >
+                            <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                            Restart
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="rounded border border-[#1E242D] bg-[#12161B] px-3 py-2.5 text-center">
+                        <p className="text-[10px] uppercase tracking-wider text-[#6C7684]">
+                          {tapCursor < tapLinesMeta.nonEmpty.length ? "Next Line (press Spacebar or Mark Line)" : "All Lines Synced"}
+                        </p>
+                        <p className="mt-1 text-base font-semibold text-[#F4EFE6]">
+                          {tapLinesMeta.nonEmpty[tapCursor]?.plain ?? "Ready — click Build Kinetic Edit below"}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] text-[#6C7684]">
+                          {sessionSong?.objectUrl ? `Playing ${sessionSong.fileName}` : "No song uploaded — using timer clock"}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={tapCursor >= tapLinesMeta.nonEmpty.length}
+                          onClick={handleMarkTapLine}
+                          className="rounded bg-[#E5A93C] px-3 py-1 text-[11px] font-semibold text-[#0B0D10] hover:bg-[#F0B84E] disabled:opacity-40"
+                        >
+                          Mark Line (Space)
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
               )}
             </div>
 

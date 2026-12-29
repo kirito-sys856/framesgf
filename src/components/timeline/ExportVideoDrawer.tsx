@@ -64,8 +64,9 @@ export function ExportVideoDrawer({
   const [showTitleHud, setShowTitleHud] = useState(false);
   const [customStartText, setCustomStartText] = useState("0:00");
   const [customEndText, setCustomEndText] = useState(() =>
-    formatExportClock(Math.min(timeline.durationMs, 30_000))
+    formatExportClock(timeline.durationMs)
   );
+  const [customRangeDirty, setCustomRangeDirty] = useState(false);
 
   useEffect(() => {
     setAspectRatio(defaultAspectRatio);
@@ -74,6 +75,12 @@ export function ExportVideoDrawer({
   useEffect(() => {
     setLocalVisualMode(visualMode ?? timeline.visualMode ?? "broll-type");
   }, [visualMode, timeline.visualMode]);
+
+  useEffect(() => {
+    if (!customRangeDirty) {
+      setCustomEndText(formatExportClock(timeline.durationMs));
+    }
+  }, [timeline.durationMs, customRangeDirty]);
 
   const effectiveVisualMode: VisualMode = visualMode ?? localVisualMode;
 
@@ -338,7 +345,10 @@ export function ExportVideoDrawer({
                   value={customStartText}
                   disabled={exporting}
                   aria-label="Export start time (m:ss)"
-                  onChange={(e) => setCustomStartText(e.target.value)}
+                  onChange={(e) => {
+                    setCustomRangeDirty(true);
+                    setCustomStartText(e.target.value);
+                  }}
                   placeholder="0:43"
                   className="w-16 rounded border border-[#2A3340] bg-[#0B0D10] px-2 py-1 font-mono text-[11px] text-[#EEF1F5] focus:border-[#E5A93C] focus:outline-none disabled:opacity-50"
                 />
@@ -348,7 +358,10 @@ export function ExportVideoDrawer({
                   value={customEndText}
                   disabled={exporting}
                   aria-label="Export end time (m:ss)"
-                  onChange={(e) => setCustomEndText(e.target.value)}
+                  onChange={(e) => {
+                    setCustomRangeDirty(true);
+                    setCustomEndText(e.target.value);
+                  }}
                   placeholder="1:14"
                   className="w-16 rounded border border-[#2A3340] bg-[#0B0D10] px-2 py-1 font-mono text-[11px] text-[#EEF1F5] focus:border-[#E5A93C] focus:outline-none disabled:opacity-50"
                 />

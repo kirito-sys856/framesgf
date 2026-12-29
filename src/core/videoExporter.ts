@@ -82,6 +82,7 @@ export interface ExportResult {
   mimeType: string;
   extension: "mp4" | "webm";
   durationMs: number;
+  actualMeasuredDurationMs?: number;
   hasAudio: boolean;
   audioWarning?: string;
 }
@@ -297,7 +298,8 @@ export function computeEditorialFontSizePx(
   widthPx: number,
   heightPx: number,
   rawScale?: number,
-  role?: string
+  role?: string,
+  isDropFlash = false
 ): number {
   const isDrop = role === "drop" || role === "hook" || role === "headline";
   const defaultRatio = isDrop ? 0.072 : 0.054;
@@ -311,7 +313,8 @@ export function computeEditorialFontSizePx(
 
   const heightBased = heightPx * ratio;
   const isPortrait = heightPx > widthPx * 1.15;
-  const portraitCap = isPortrait ? Math.min(widthPx * 0.105, heightPx * 0.068) : heightPx * 0.085;
+  const basePortraitCap = isPortrait ? Math.min(widthPx * 0.105, heightPx * 0.068) : heightPx * 0.085;
+  const portraitCap = isDropFlash ? basePortraitCap * 1.15 : basePortraitCap;
   return Math.max(14, Math.round(Math.min(heightBased, portraitCap)));
 }
 
@@ -1505,7 +1508,7 @@ export function computeTransitionOverlay(
   };
 }
 
-function applyTextTransform(text: string, transform: string): string {
+export function applyTextTransform(text: string, transform: string): string {
   switch (transform) {
     case "uppercase":
       return text.toUpperCase();
@@ -1666,7 +1669,7 @@ async function loadVideoElement(objectUrl: string, startSec: number): Promise<HT
   });
 }
 
-function setCanvasLetterSpacing(ctx: CanvasRenderingContext2D, value: string): void {
+export function setCanvasLetterSpacing(ctx: CanvasRenderingContext2D, value: string): void {
   const withSpacing = ctx as CanvasRenderingContext2D & { letterSpacing?: string };
   if ("letterSpacing" in withSpacing) {
     try {
@@ -1693,6 +1696,7 @@ function drawExportFrame(params: {
   rawMediaByAssetId: Map<string, HTMLImageElement | HTMLVideoElement>;
   trackLabel: string;
   showTitleHud?: boolean;
+  disablePerWordBlur?: boolean;
 }): void {
   const {
     ctx,
@@ -1710,6 +1714,7 @@ function drawExportFrame(params: {
     rawMediaByAssetId,
     trackLabel,
     showTitleHud = false,
+    disablePerWordBlur = false,
   } = params;
 
   const activeVisualMode: VisualMode = visualMode ?? timeline.visualMode ?? "broll-type";
@@ -2058,7 +2063,7 @@ function drawExportFrame(params: {
       const fontFamilyCss = buildPresetFontStack(preset);
       const fontWeight = preset.weight;
       const initialFontSizePx = Math.round(
-        computeEditorialFontSizePx(w, h, rawScale, role) * preset.sizeMultiplier
+        computeEditorialFontSizePx(w, h, rawScale, role, Boolean(kineticInfo?.isDropFlash)) * preset.sizeMultiplier
       );
 
       const rawText = String(clip.params.sampleText ?? clip.label);
@@ -2231,20 +2236,6 @@ function drawExportFrame(params: {
           ctx.fillStyle = blk.accentHex;
           ctx.fillRect(ruleX, ruleTop, ruleW, ruleH * ruleGrow);
           ctx.fillRect(ruleX, ruleTop, Math.round(w * 0.032) * ruleGrow, Math.max(1.5, ruleW * 0.7));
-          ctx.restore();
-        } else if (comp === "corner-stack") {
-          const stampText = formatKineticIndexStamp(blk.kineticInfo.index, blk.kineticInfo.total);
-          const stampSize = Math.max(10, Math.round(Math.min(w, h) * 0.023));
-          const stampY =
-            centerY + parallax.text.yPx + kinetic.swayYPx - blockHeight / 2 - stampSize * 1.1;
-          ctx.save();
-          ctx.globalAlpha = kinetic.opacity * 0.85;
-          ctx.font = `500 ${stampSize}px "IBM Plex Mono", ui-monospace, Menlo, monospace`;
-          setCanvasLetterSpacing(ctx, `${(stampSize * 0.12).toFixed(1)}px`);
-          ctx.textAlign = "left";
-          ctx.textBaseline = "middle";
-          ctx.fillStyle = blk.accentHex;
-          ctx.fillText(stampText, anchorX + parallax.text.xPx + kinetic.swayXPx, stampY);
           ctx.restore();
         }
       }
@@ -2420,7 +2411,7 @@ function drawExportFrame(params: {
             ctx.globalAlpha = kinetic.opacity * entry.opacity;
             ctx.translate(wPos.centerX, y + entry.translateYPx);
             ctx.scale(entry.scale, entry.scale);
-            if (hasFilterSupport && entry.blurPx > 0.35) {
+            if (hasFilterSupport && !disablePerWordBlur && entry.blurPx > 0.35) {
               ctx.filter = `blur(${entry.blurPx.toFixed(1)}px)`;
             } else if (hasFilterSupport) {
               ctx.filter = "none";
@@ -2533,6 +2524,7 @@ export async function exportTimelineVideo(options: ExportTimelineOptions): Promi
   const rawMediaByAssetId = new Map<string, HTMLImageElement | HTMLVideoElement>();
   let audioCtx: AudioContext | null = null;
   let audioSource: AudioBufferSourceNode | null = null;
+  let silentKeepaliveSource: AudioBufferSourceNode | null = null;
   let audioDest: MediaStreamAudioDestinationNode | null = null;
   let cleanupExportSfx: (() => void) | null = null;
   let hasAudio = false;
@@ -2542,6 +2534,7 @@ export async function exportTimelineVideo(options: ExportTimelineOptions): Promi
   let recorder: MediaRecorder | null = null;
   let rafId = 0;
   let timerId = 0;
+  let tailTimerId = 0;
   let cleanupRan = false;
 
   const stopResources = () => {
@@ -2549,12 +2542,22 @@ export async function exportTimelineVideo(options: ExportTimelineOptions): Promi
     cleanupRan = true;
     if (rafId) cancelAnimationFrame(rafId);
     if (timerId) window.clearTimeout(timerId);
+    if (tailTimerId) window.clearTimeout(tailTimerId);
     try {
       cleanupExportSfx?.();
     } catch {
       // Ignore SFX node cleanup errors
     }
     cleanupExportSfx = null;
+    try {
+      if (silentKeepaliveSource) {
+        silentKeepaliveSource.stop();
+        silentKeepaliveSource.disconnect();
+      }
+    } catch {
+      // Already stopped
+    }
+    silentKeepaliveSource = null;
     try {
       if (audioSource) {
         audioSource.stop();
@@ -2782,6 +2785,7 @@ export async function exportTimelineVideo(options: ExportTimelineOptions): Promi
     const activeMimeType = recorder.mimeType || format.mimeType || "video/webm";
     const activeExtension = mimeToExtension(activeMimeType);
     const chunks: BlobPart[] = [];
+    let actualMeasuredDurationMs = range.durationMs;
 
     const resultPromise = new Promise<ExportResult>((resolve, reject) => {
       if (!recorder) {
@@ -2835,6 +2839,7 @@ export async function exportTimelineVideo(options: ExportTimelineOptions): Promi
           mimeType: activeMimeType,
           extension: activeExtension,
           durationMs: range.durationMs,
+          actualMeasuredDurationMs,
           hasAudio,
           ...(audioWarning ? { audioWarning } : {}),
         });
@@ -2860,11 +2865,34 @@ export async function exportTimelineVideo(options: ExportTimelineOptions): Promi
     }
 
     recorder.start(250);
+    // Keep Web Audio clock continuous for the full export window so MP4 muxers never truncate on silence
+    if (hasAudio && audioCtx && audioDest) {
+      try {
+        const silentBuf = audioCtx.createBuffer(1, audioCtx.sampleRate, audioCtx.sampleRate);
+        const silentSrc = audioCtx.createBufferSource();
+        silentSrc.buffer = silentBuf;
+        silentSrc.loop = true;
+        const zeroGain = audioCtx.createGain();
+        zeroGain.gain.value = 0;
+        silentSrc.connect(zeroGain);
+        zeroGain.connect(audioDest);
+        silentSrc.start(0);
+        silentKeepaliveSource = silentSrc;
+      } catch {
+        // Ignore silent keepalive creation failure
+      }
+    }
+
     if (hasAudio && audioCtx && audioSource && audioSource.buffer) {
       const audioOffsetMs = Math.max(0, Math.round(options.timeline.audioOffsetMs ?? 0));
       const startOffsetSec = (audioOffsetMs + range.startMs) / 1000;
       const remainingSec = audioSource.buffer.duration - startOffsetSec;
-      if (remainingSec >= 0.05) {
+      if (remainingSec < 0.05) {
+        audioWarning = `Song ended before this export offset (${formatExportClock(Math.round(startOffsetSec * 1000))} past ${formatExportClock(Math.round(audioSource.buffer.duration * 1000))} track end) — exporting video without song audio.`;
+      } else {
+        if (remainingSec + 0.25 < range.durationMs / 1000) {
+          audioWarning = `Song audio ends ${remainingSec.toFixed(1)}s into this ${(range.durationMs / 1000).toFixed(1)}s export — remainder continues silently.`;
+        }
         const playDurSec = Math.min(range.durationMs / 1000, remainingSec);
         audioSource.start(0, startOffsetSec, playDurSec);
       }
@@ -2878,6 +2906,10 @@ export async function exportTimelineVideo(options: ExportTimelineOptions): Promi
     let lastDrawAt = -frameIntervalMs;
     let lastActiveClipId: string | null = null;
     let finishedLoop = false;
+    let disableHeavyBlur = false;
+    const canvasVideoTrack = canvasStream?.getVideoTracks()[0] as
+      | (MediaStreamTrack & { requestFrame?: () => void })
+      | undefined;
 
     const tick = () => {
       if (rafId) {
@@ -2893,8 +2925,9 @@ export async function exportTimelineVideo(options: ExportTimelineOptions): Promi
       const now = performance.now();
       const elapsedMs = Math.min(range.durationMs, Math.max(0, now - startedAt));
       const playheadMs = range.startMs + elapsedMs;
+      const reachedEnd = elapsedMs >= range.durationMs;
 
-      if (now - lastDrawAt >= frameIntervalMs - 2 || elapsedMs >= range.durationMs) {
+      if (now - lastDrawAt >= frameIntervalMs - 2 || reachedEnd) {
         lastDrawAt = now;
         if (loadedVideo && loadedVideo.readyState >= 2) {
           const targetSec = playheadMs / 1000;
@@ -2973,6 +3006,8 @@ export async function exportTimelineVideo(options: ExportTimelineOptions): Promi
             }
           }
         }
+
+        const drawStart = performance.now();
         drawExportFrame({
           ctx,
           w: preset.width,
@@ -2989,20 +3024,34 @@ export async function exportTimelineVideo(options: ExportTimelineOptions): Promi
           rawMediaByAssetId,
           trackLabel,
           showTitleHud: Boolean(options.showTitleHud),
+          disablePerWordBlur: disableHeavyBlur,
         });
+        if (!disableHeavyBlur && performance.now() - drawStart > 28) {
+          disableHeavyBlur = true;
+        }
+        if (reachedEnd) {
+          try {
+            canvasVideoTrack?.requestFrame?.();
+          } catch {
+            // Ignore requestFrame quirks
+          }
+        }
         options.onProgress?.({
           progress: Math.min(1, elapsedMs / range.durationMs),
           elapsedMs,
           totalMs: range.durationMs,
-          phase: elapsedMs >= range.durationMs ? "finalizing" : "recording",
+          phase: reachedEnd ? "finalizing" : "recording",
         });
       }
 
-      if (elapsedMs >= range.durationMs) {
+      if (reachedEnd) {
         finishedLoop = true;
-        if (recorder && recorder.state !== "inactive") {
-          recorder.stop();
-        }
+        tailTimerId = window.setTimeout(() => {
+          actualMeasuredDurationMs = Math.round(performance.now() - startedAt);
+          if (recorder && recorder.state !== "inactive") {
+            recorder.stop();
+          }
+        }, 180);
         return;
       }
 

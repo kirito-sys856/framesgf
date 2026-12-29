@@ -10,6 +10,7 @@ import {
   EDITORIAL_LINE_HEIGHT,
   EDITORIAL_MAX_WIDTH_RATIO,
   KINETIC_EXIT_MS,
+  applyTextTransform,
   computeBeatPulse,
   computeBeatRing,
   computeEditorialFontSizePx,
@@ -22,12 +23,16 @@ import {
   drawPureKineticArchitecture,
   drawPureKineticBackdrop,
   formatCornerTrackLabel,
+  layoutStyledWords,
+  loadFontReady,
   resolveAmbientPalette,
   resolveKineticClipInfo,
   resolvePureKineticPolarityColors,
   resolveTextAnimationStyle,
+  setCanvasLetterSpacing,
   wrapTextToFit,
 } from "../../core/videoExporter.ts";
+import type { StyledWordInput } from "../../core/videoExporter.ts";
 import {
   TYPOGRAPHY_PRESETS,
   buildPresetFontStack,
@@ -130,6 +135,7 @@ export function TimelinePreview({
   const bgVideoRef = useRef<HTMLVideoElement | null>(null);
   const mediaInputRef = useRef<HTMLInputElement | null>(null);
   const [frameSize, setFrameSize] = useState({ width: 180, height: 320 });
+  const [fontsReadyTick, setFontsReadyTick] = useState(0);
   const [failedMediaUrl, setFailedMediaUrl] = useState<string | null>(null);
 
   // Measure actual frame dimensions so editorial typography & shrink-to-fit match export geometry
@@ -148,6 +154,26 @@ export function TimelinePreview({
     ro.observe(el);
     return () => ro.disconnect();
   }, [aspectRatio]);
+
+  // Preload curated Google Fonts before measuring word wrapping so preview matches exported metrics
+  useEffect(() => {
+    let cancelled = false;
+    const loads: Array<Promise<void>> = [
+      loadFontReady("Instrument Serif", 400),
+      loadFontReady('italic 400 48px "Instrument Serif"'),
+      loadFontReady("Playfair Display", 700),
+      loadFontReady('italic 600 48px "Playfair Display"'),
+      loadFontReady("IBM Plex Mono", 500),
+      loadFontReady("Plus Jakarta Sans", 700),
+      ...Object.values(TYPOGRAPHY_PRESETS).map((p) => loadFontReady(p.fontFamily, p.weight)),
+    ];
+    void Promise.all(loads).then(() => {
+      if (!cancelled) setFontsReadyTick((t) => t + 1);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Pre-build a compact procedural film grain tile and offscreen measure context once
   useEffect(() => {
@@ -736,8 +762,13 @@ export function TimelinePreview({
                   : undefined;
 
             const initialFontSizePx = Math.round(
-              computeEditorialFontSizePx(frameSize.width, frameSize.height, rawScale, role) *
-                preset.sizeMultiplier
+              computeEditorialFontSizePx(
+                frameSize.width,
+                frameSize.height,
+                rawScale,
+                role,
+                Boolean(kineticInfo?.isDropFlash)
+              ) * preset.sizeMultiplier
             );
             const maxWidthPx =
               frameSize.width *
@@ -750,6 +781,7 @@ export function TimelinePreview({
                 : EDITORIAL_MAX_WIDTH_RATIO);
 
             const mCtx = measureCtxRef.current;
+            const fontReadyVersion = fontsReadyTick;
             const fitted = wrapTextToFit({
               text: transform === "uppercase" ? text.toUpperCase() : text,
               maxWidthPx,
@@ -757,12 +789,13 @@ export function TimelinePreview({
               minFontSizePx: 10,
               maxLines: 5,
               measureWidthAtSize: (segment, sizePx) => {
-                if (!mCtx) return segment.length * sizePx * 0.56;
+                if (!mCtx) return segment.length * sizePx * 0.56 + fontReadyVersion * 0;
                 mCtx.font = `${preset.italic && animationStyle !== "editorial-duo" ? "italic " : ""}${weight} ${sizePx}px ${fontStack}`;
+                setCanvasLetterSpacing(mCtx, `${(sizePx * preset.letterSpacingEm).toFixed(2)}px`);
                 return (
                   mCtx.measureText(segment).width +
-                  segment.length * sizePx * preset.letterSpacingEm +
-                  sizePx * (preset.italic ? 0.1 : 0.03)
+                  sizePx * (preset.italic ? 0.1 : 0.03) +
+                  fontReadyVersion * 0
                 );
               },
             });
@@ -838,24 +871,32 @@ export function TimelinePreview({
                 ? {
                     position: "absolute" as const,
                     left: "11%",
-                    top: cornerIsUpper ? "24%" : undefined,
-                    bottom: cornerIsUpper ? undefined : "24%",
+                    top: cornerIsUpper ? "31%" : "67%",
+                    transform: "translateY(-50%)",
                     width: "75%",
                     textAlign: "left" as const,
                   }
-                : isLeftComp
+                : isPureKinetic && comp === "split-wipe"
                   ? {
                       position: "relative" as const,
-                      alignSelf: "flex-start" as const,
-                      marginLeft: comp === "left-rule" ? "14.5%" : "11%",
-                      width: comp === "left-rule" ? "73%" : "75%",
-                      textAlign: "left" as const,
-                    }
-                  : {
-                      position: "relative" as const,
-                      maxWidth: isPureKinetic ? "78%" : `${Math.round(EDITORIAL_MAX_WIDTH_RATIO * 100)}%`,
+                      width: "100%",
+                      paddingLeft: "11%",
+                      paddingRight: "11%",
                       textAlign: "center" as const,
-                    };
+                    }
+                  : isLeftComp
+                    ? {
+                        position: "relative" as const,
+                        alignSelf: "flex-start" as const,
+                        marginLeft: comp === "left-rule" ? "14.5%" : "11%",
+                        width: comp === "left-rule" ? "73%" : "75%",
+                        textAlign: "left" as const,
+                      }
+                    : {
+                        position: "relative" as const,
+                        maxWidth: isPureKinetic ? "78%" : `${Math.round(EDITORIAL_MAX_WIDTH_RATIO * 100)}%`,
+                        textAlign: "center" as const,
+                      };
 
             const renderBody = () => {
               if (animationStyle === "typewriter") {
@@ -930,12 +971,71 @@ export function TimelinePreview({
                 >
                   {wordsPerLine.map((words, lIdx) => {
                     const lineStartWordIdx = wordCounter;
+                    const baseTrackingPx = fitted.fontSizePx * preset.letterSpacingEm + previewTrackingSpreadPx;
+                    const styledLineInputs: StyledWordInput[] = words.map((word, wIdx) => {
+                      const absWordIdx = lineStartWordIdx + wIdx;
+                      const isDuoItalic =
+                        animationStyle === "editorial-duo" &&
+                        (lIdx === 0 ||
+                          (wordsPerLine.length === 1 && wIdx === words.length - 1 && words.length > 1) ||
+                          (Boolean(kineticInfo) && absWordIdx === kineticInfo!.accentWordIndex));
+                      const wordItalic =
+                        animationStyle === "editorial-duo" ? isDuoItalic : Boolean(preset.italic);
+                      const wordFontSize = isDuoItalic
+                        ? Math.round(fitted.fontSizePx * 1.12)
+                        : fitted.fontSizePx;
+                      const wordFamily =
+                        animationStyle === "editorial-duo"
+                          ? isDuoItalic
+                            ? buildPresetFontStack(edPreset)
+                            : '"Plus Jakarta Sans", "Inter", system-ui, sans-serif'
+                          : fontStack;
+                      const wordWeight =
+                        animationStyle === "editorial-duo" ? (isDuoItalic ? 400 : 700) : weight;
+                      return {
+                        text: isDuoItalic ? word : applyTextTransform(word, transform),
+                        fontSpec: `${wordItalic ? "italic " : ""}${wordWeight} ${wordFontSize}px ${wordFamily}`,
+                        isItalic: wordItalic,
+                      };
+                    });
+
+                    const laidOutLine = layoutStyledWords({
+                      words: styledLineInputs,
+                      fontSizePx: fitted.fontSizePx,
+                      extraTrackingPx: previewTrackingSpreadPx,
+                      align: isLeftComp ? "left" : "center",
+                      measureWord: (word, spec) => {
+                        if (!mCtx) return word.length * fitted.fontSizePx * 0.56;
+                        mCtx.font = spec;
+                        setCanvasLetterSpacing(mCtx, `${baseTrackingPx.toFixed(2)}px`);
+                        return mCtx.measureText(word).width;
+                      },
+                      measureSpace: (spec) => {
+                        if (!mCtx) return fitted.fontSizePx * 0.28;
+                        mCtx.font = spec;
+                        setCanvasLetterSpacing(mCtx, "0px");
+                        return mCtx.measureText(" ").width;
+                      },
+                    });
+
+                    const maxLineSpan = isLeftComp
+                      ? frameSize.width * (comp === "left-rule" ? 0.795 : 0.83)
+                      : frameSize.width * 0.88;
+                    const fitScale =
+                      laidOutLine.totalWidthPx > maxLineSpan && laidOutLine.totalWidthPx > 0
+                        ? maxLineSpan / laidOutLine.totalWidthPx
+                        : 1;
+
                     return (
                       <div
                         key={`${clip.id}_kl_${lIdx}`}
-                        className={`flex flex-wrap items-baseline ${
+                        className={`flex flex-nowrap whitespace-nowrap items-baseline ${
                           isLeftComp ? "justify-start" : "justify-center"
                         } ${animationStyle === "mask-rise" ? "overflow-hidden" : ""}`}
+                        style={{
+                          transform: fitScale < 1 ? `scale(${fitScale.toFixed(4)})` : undefined,
+                          transformOrigin: isLeftComp ? "left center" : "center center",
+                        }}
                       >
                         {words.map((word, wIdx) => {
                           const absWordIdx = lineStartWordIdx + wIdx;
@@ -1012,6 +1112,10 @@ export function TimelinePreview({
               );
             };
 
+            const ruleW = Math.max(1.5, Math.round(frameSize.width * 0.004));
+            const topTickW = Math.round(frameSize.width * 0.032);
+            const topTickH = Math.max(1.5, ruleW * 0.7);
+
             return (
               <div key={clip.id} style={wrapperPosStyle}>
                 {/* Pure Kinetic Composition Underlays */}
@@ -1036,9 +1140,9 @@ export function TimelinePreview({
                 {isPureKinetic && comp === "split-wipe" && (
                   <div
                     aria-hidden="true"
-                    className="pointer-events-none absolute inset-y-[-8px] left-[-10%] right-[-10%]"
+                    className="pointer-events-none absolute inset-y-[-8px] left-[6%]"
                     style={{
-                      width: `${(120 * compAnimFactor).toFixed(1)}%`,
+                      width: `${(88 * compAnimFactor).toFixed(1)}%`,
                       backgroundColor: hexToRgba(
                         accentHex,
                         (kineticPolarityColors.inverted ? 0.14 : 0.18) * kinetic.opacity
@@ -1051,30 +1155,29 @@ export function TimelinePreview({
                 )}
 
                 {isPureKinetic && comp === "left-rule" && (
-                  <div
-                    aria-hidden="true"
-                    className="pointer-events-none absolute -left-[6%] top-[-6%] bottom-[-6%] origin-top"
-                    style={{
-                      width: `${Math.max(1.5, Math.round(frameSize.width * 0.004))}px`,
-                      backgroundColor: accentHex,
-                      opacity: kinetic.opacity,
-                      transform: `translate(${previewSwayX.toFixed(1)}px, ${previewSwayY.toFixed(1)}px) scaleY(${compAnimFactor.toFixed(3)})`,
-                    }}
-                  />
-                )}
-
-                {isPureKinetic && comp === "corner-stack" && kineticInfo && (
-                  <div
-                    className="mb-1 font-mono uppercase tracking-[0.12em]"
-                    style={{
-                      fontSize: `${Math.max(8, Math.round(Math.min(frameSize.width, frameSize.height) * 0.023))}px`,
-                      color: accentHex,
-                      opacity: kinetic.opacity * 0.85,
-                      transform: `translate(${previewSwayX.toFixed(1)}px, ${previewSwayY.toFixed(1)}px)`,
-                    }}
-                  >
-                    {formatKineticIndexStamp(kineticInfo.index, kineticInfo.total)}
-                  </div>
+                  <>
+                    <div
+                      aria-hidden="true"
+                      className="pointer-events-none absolute -left-[6%] top-[-6%] bottom-[-6%] origin-top"
+                      style={{
+                        width: `${ruleW}px`,
+                        backgroundColor: accentHex,
+                        opacity: kinetic.opacity,
+                        transform: `translate(${previewSwayX.toFixed(1)}px, ${previewSwayY.toFixed(1)}px) scaleY(${compAnimFactor.toFixed(3)})`,
+                      }}
+                    />
+                    <div
+                      aria-hidden="true"
+                      className="pointer-events-none absolute -left-[6%] top-[-6%] origin-left"
+                      style={{
+                        width: `${topTickW}px`,
+                        height: `${topTickH}px`,
+                        backgroundColor: accentHex,
+                        opacity: kinetic.opacity,
+                        transform: `translate(${previewSwayX.toFixed(1)}px, ${previewSwayY.toFixed(1)}px) scaleX(${compAnimFactor.toFixed(3)})`,
+                      }}
+                    />
+                  </>
                 )}
 
                 {renderBody()}
