@@ -13,6 +13,7 @@ import { DEFAULT_TRACK_IDS, applyTimelinePatch, undoTimelinePatch } from "./core
 import { sfxEngine } from "./audio/sfxEngine.ts";
 import { mergeVaultData, parseVaultImport, serializeVaultExport } from "./core/vaultIO.ts";
 import { fetchHealthStatus } from "./services/apiClient.ts";
+import type { VoiceProfile } from "./core/voiceHumanizer.ts";
 import {
   STORAGE_WARN_BYTES,
   loadDirectorPlans,
@@ -20,11 +21,13 @@ import {
   loadSwipeEntries,
   loadTimelineState,
   loadVaultState,
+  loadVoiceProfile,
   saveDirectorPlans,
   saveEditingSkills,
   saveSwipeEntries,
   saveTimelineState,
   saveVaultState,
+  saveVoiceProfile,
 } from "./services/storage.ts";
 import { SetupBanner } from "./components/shared/SetupBanner.tsx";
 import { VideoAnalyzerView } from "./components/analyzer/VideoAnalyzerView.tsx";
@@ -201,6 +204,7 @@ export default function App() {
   const [editingSkills, setEditingSkills] = useState<EditingSkillCard[]>(() => loadEditingSkills());
   const [swipeEntries, setSwipeEntries] = useState<SwipeEntry[]>(() => loadSwipeEntries());
   const [directorPlans, setDirectorPlans] = useState<SavedDirectorPlan[]>(() => loadDirectorPlans());
+  const [voiceProfile, setVoiceProfile] = useState<VoiceProfile>(() => loadVoiceProfile());
 
   const [timeline, setTimeline] = useState<TimelineState>(() => loadTimelineState());
   const [undoStack, setUndoStack] = useState<TimelinePatch[]>([]);
@@ -374,6 +378,10 @@ export default function App() {
   }, [swipeEntries]);
 
   useEffect(() => {
+    saveVoiceProfile(voiceProfile);
+  }, [voiceProfile]);
+
+  useEffect(() => {
     const res = saveDirectorPlans(directorPlans);
     setStorageWarnings((prev) => {
       const next = { ...prev };
@@ -412,7 +420,8 @@ export default function App() {
       editingSkills,
       swipeEntries,
       directorPlans,
-      timeline
+      timeline,
+      voiceProfile
     );
     const blob = new Blob([json], { type: "application/json" });
     const url = URL.createObjectURL(blob);
@@ -436,7 +445,8 @@ export default function App() {
       editingSkills,
       swipeEntries,
       directorPlans,
-      timeline
+      timeline,
+      voiceProfile
     );
     setTemplates(merged.templates);
     setBundles(merged.bundles);
@@ -444,6 +454,9 @@ export default function App() {
     setEditingSkills(merged.editingSkills);
     setSwipeEntries(merged.swipeEntries);
     setDirectorPlans(merged.directorPlans);
+    if (merged.voiceProfile) {
+      setVoiceProfile(merged.voiceProfile);
+    }
     if (merged.restoredTimeline && merged.timeline) {
       setTimeline(merged.timeline);
       setUndoStack([]);
@@ -1153,6 +1166,8 @@ export default function App() {
             templates={templates}
             editingSkills={editingSkills}
             swipeEntries={swipeEntries}
+            voiceProfile={voiceProfile}
+            onChangeVoiceProfile={setVoiceProfile}
             onAddSkill={(skill) => setEditingSkills((prev) => [skill, ...prev])}
             onDeleteSkill={(id) => setEditingSkills((prev) => prev.filter((s) => s.id !== id))}
             onAddSwipe={(entry) => setSwipeEntries((prev) => [entry, ...prev])}

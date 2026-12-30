@@ -97,13 +97,19 @@ import {
   BUILTIN_TEMPLATES,
   mergeBundlesWithBuiltins,
   mergeTemplatesWithBuiltins,
+  resolveBundleDesignSystem,
 } from "./builtinBundles";
 import { buildRawAutoEditTimeline } from "./rawAutoEdit";
 import {
   DROP_FLASH_COOLDOWN_MS,
   KINETIC_COMPOSITIONS,
   MAX_SNAP_DISTANCE_MS,
+  MAX_TRAILING_HOLD_MS,
+  MIN_OPENING_TITLE_MS,
+  TRAIL_LYRIC_CAP_MS,
+  balanceLyricLines,
   buildKineticTimeline,
+  chooseAccentWordIndex,
   cleanKineticLyricsLines,
   computeDropFlashPolarity,
   formatKineticIndexStamp,
@@ -2186,9 +2192,10 @@ test("splitLyricsToBeatHits eliminates dead blank screens across sparse beat gap
   );
 });
 
-test("parseLrcLyrics parses [MM:SS.xx] tags relative to viral window and buildKineticTimeline prefers LRC over beat grid", () => {
+test("parseLrcLyrics carries active pre-window line at 0ms, caps trailing holds, and emits end-tag in buildKineticTimeline", () => {
   const lrc = [
-    "[00:12.00] Before viral window ignored",
+    "[00:04.00] Earlier line should not carry",
+    "[00:12.00] Active line at window start",
     "[Verse 1]",
     "[00:46.20] Reflections in the water",
     "[Chorus]",
@@ -2198,16 +2205,24 @@ test("parseLrcLyrics parses [MM:SS.xx] tags relative to viral window and buildKi
   ].join("\n");
 
   const hits = parseLrcLyrics(lrc, 45_000, 75_000);
-  assert.equal(hits.length, 3);
-  assert.equal(hits[0].text, "Reflections in the water");
-  assert.equal(hits[0].startMs, 1_200);
-  assert.equal(hits[0].endMs, 4_500);
-  assert.equal(hits[1].text, "Fading in the dark");
-  assert.equal(hits[1].startMs, 4_500);
-  assert.equal(hits[1].endMs, 9_000);
-  assert.equal(hits[2].text, "Still standing in the rain");
-  assert.equal(hits[2].startMs, 9_000);
-  assert.equal(hits[2].endMs, 30_000);
+  assert.equal(hits.length, 4);
+  assert.equal(hits[0].text, "Active line at window start");
+  assert.equal(hits[0].startMs, 0);
+  assert.equal(hits[0].endMs, 1_200);
+  assert.equal(hits[1].text, "Reflections in the water");
+  assert.equal(hits[1].startMs, 1_200);
+  assert.equal(hits[1].endMs, 4_500);
+  assert.equal(hits[2].text, "Fading in the dark");
+  assert.equal(hits[2].startMs, 4_500);
+  assert.equal(hits[2].endMs, 9_000);
+  assert.equal(hits[3].text, "Still standing in the rain");
+  assert.equal(hits[3].startMs, 9_000);
+  assert.equal(hits[3].endMs, 9_000 + MAX_TRAILING_HOLD_MS);
+
+  // When first in-window line starts < 350ms into window, no pre-window line is injected
+  const immediateHits = parseLrcLyrics("[00:10.00] Early\n[00:45.10] Right on beat", 45_000, 60_000);
+  assert.equal(immediateHits[0].text, "Right on beat");
+  assert.equal(immediateHits[0].startMs, 100);
 
   const existing = createDefaultTimelineState(15_000);
   const profile = {
@@ -2228,9 +2243,15 @@ test("parseLrcLyrics parses [MM:SS.xx] tags relative to viral window and buildKi
     windowStartMs: 45_000,
     windowEndMs: 75_000,
   });
-  assert.equal(built.hits.length, 3);
-  assert.equal(built.hits[0].startMs, 1_200);
+  assert.equal(built.hits.length, 5);
+  assert.equal(built.hits[0].startMs, 0);
+  assert.equal(built.hits[3].endMs, 9_000 + TRAIL_LYRIC_CAP_MS);
+  assert.equal(built.hits[4].isEndTag, true);
+  assert.equal(built.hits[4].text, "Reflections");
+  assert.equal(built.hits[4].startMs, 9_000 + TRAIL_LYRIC_CAP_MS);
+  assert.equal(built.hits[4].endMs, 30_000);
   assert.equal(built.timeline.audioOffsetMs, 45_000);
+  assert.equal(built.designSystem.showGrid, false);
 });
 
 test("computeEditorialFontSizePx scales 9:16 drop-flash text strictly larger than normal hits", () => {
@@ -2297,6 +2318,137 @@ test("LRCLIB lyrics helpers parse Artist - Track queries, normalize records, and
   assert.equal(ranked[2].hasSynced, false);
 });
 
+test("wrapTextLines rebalances 2-line single-paragraph orphan words <= 4 chars", () => {
+  const mono = (s: string) => s.length * 10;
+  // Width 175 fits "I see myself in" (150px) leaving "you" (30px) as a 3-char orphan.
+  // Balanced split picks ["I see myself", "in you"] where both fit <= 175px.
+  const lines = wrapTextLines("I see myself in you", 175, mono);
+  assert.deepEqual(lines, ["I see myself", "in you"]);
+});
 
+test("Starter Packs expose coordinated BundleDesignSystem configs with grid disabled on editorial/music packs", () => {
+  assert.equal(BUILTIN_BUNDLES.length, 6);
+  for (const bundle of BUILTIN_BUNDLES) {
+    const ds = resolveBundleDesignSystem(bundle);
+    assert.match(ds.palette.ground, /^#[0-9a-f]{6}$/i);
+    assert.match(ds.palette.secondaryWash, /^#[0-9a-f]{6}$/i);
+    assert.match(ds.palette.ink, /^#[0-9a-f]{6}$/i);
+    assert.match(ds.palette.accent, /^#[0-9a-f]{6}$/i);
+    if (bundle.name === "Dark UI Editorial" || bundle.name === "Retro CRT Loop") {
+      assert.equal(ds.showGrid, true);
+      assert.equal(ds.showCornerMarks, true);
+      assert.equal(ds.bgStyle, "terminal-matrix");
+    } else {
+      assert.equal(ds.showGrid, false);
+      assert.equal(ds.showCornerMarks, false);
+    }
+  }
+  const fallbackTech = resolveBundleDesignSystem(undefined, "dark-ui-code");
+  assert.equal(fallbackTech.showGrid, true);
+  const fallbackEditorial = resolveBundleDesignSystem(undefined, "editorial-noir");
+  assert.equal(fallbackEditorial.showGrid, false);
+});
 
+test("chooseAccentWordIndex honors accentRule and penalizes repeated recent words", () => {
+  const idxVerb = chooseAccentWordIndex("Clouds slowly drift away", "verbs-only", []);
+  assert.equal(idxVerb, 2); // "drift"
 
+  const idxContrast = chooseAccentWordIndex("Standing inside the room", "contrast-word", []);
+  assert.equal(idxContrast, 1); // "inside"
+
+  // Penalizing "shadows" prevents repeating the same word across consecutive hits
+  const idxFresh = chooseAccentWordIndex("Chasing shadows tonight", "keyword", ["shadows"]);
+  assert.notEqual(idxFresh, 1);
+});
+
+test("computeKineticTextMotion and computeWordEntryState vary cleanly by motionCurve and transition", () => {
+  const editorial = computeKineticTextMotion(120, 0, 2400, [], "editorial-ease", "soft-dissolve");
+  const linear = computeKineticTextMotion(120, 0, 2400, [], "linear-type", "typewriter-snap");
+  assert.equal(linear.blurPx, 0);
+  assert.equal(linear.swayYPx, 0);
+  assert.ok(editorial.blurPx > 0);
+
+  const springWord = computeWordEntryState(90, 0, 3, 2400, "snappy-spring", "hard-cut-flash");
+  const linearWord = computeWordEntryState(90, 0, 3, 2400, "linear-type", "typewriter-snap");
+  assert.equal(linearWord.blurPx, 0);
+  assert.equal(linearWord.scale, 1);
+  assert.ok(springWord.opacity > 0);
+});
+
+test("balanceLyricLines fixes 3-line orphan wraps like 'I tried to put it out for you to get'", () => {
+  const input = "I tried to put it out for you to get";
+  const balanced = balanceLyricLines(input);
+  const splitLines = balanced.split("\n");
+  assert.ok(splitLines.length >= 2 && splitLines.length <= 3, `Expected 2-3 lines, got ${splitLines.length}`);
+  const lastWords = splitLines[splitLines.length - 1].trim().split(/\s+/).filter(Boolean);
+  assert.ok(
+    !(lastWords.length === 1 && lastWords[0].length <= 4),
+    `Trailing orphan found in: ${JSON.stringify(splitLines)}`
+  );
+  // Preserves exact words without dropping or inventing any token
+  assert.deepEqual(balanced.split(/\s+/), input.split(/\s+/));
+
+  // Verify untouched wrapTextLines keeps the balanced lines intact at typical 9:16 width
+  const mono = (s: string) => s.length * 10;
+  const wrapped = wrapTextLines(balanced, 180, mono);
+  assert.deepEqual(wrapped, splitLines);
+
+  // Short 1-3 word lines stay untouched on a single line
+  assert.equal(balanceLyricLines("Stay here tonight"), "Stay here tonight");
+});
+
+test("parseLrcLyrics and buildKineticTimeline prepend subtle opening song-title card when first lyric starts >= 3s", () => {
+  assert.equal(MIN_OPENING_TITLE_MS, 3_000);
+  const lrc = [
+    "[00:04.50] First line after intro",
+    "[00:08.00] Second line follows",
+  ].join("\n");
+
+  const hits = parseLrcLyrics(lrc, 0, 12_000, { trackTitle: "Reflections.mp3" });
+  assert.equal(hits.length, 3);
+  assert.equal(hits[0].text, "Reflections");
+  assert.equal(hits[0].startMs, 0);
+  assert.equal(hits[0].endMs, 4_500);
+  assert.equal(hits[0].isOpeningTitle, true);
+  assert.equal(hits[0].isEndTag, true);
+  assert.equal(hits[1].text, "First line after intro");
+  assert.equal(hits[1].startMs, 4_500);
+
+  // No opening title card when first lyric starts < 3s
+  const fastHits = parseLrcLyrics("[00:01.80] Starts quickly\n[00:05.00] Next line", 0, 9_000, {
+    trackTitle: "Reflections.mp3",
+  });
+  assert.equal(fastHits.length, 2);
+  assert.equal(fastHits[0].isOpeningTitle, undefined);
+
+  // buildKineticTimeline emits distinct _txt_intro ID, role: intro, and non-tech grid disabled
+  const built = buildKineticTimeline({
+    existingTimeline: createDefaultTimelineState(15_000),
+    audioProfile: {
+      fileName: "Reflections.mp3",
+      durationMs: 120_000,
+      estimatedBpm: 118,
+      bpmConfidence: 0.85,
+      beatMarkersMs: [0, 4_500, 8_000],
+      energyBuckets: new Array(120).fill(0.5),
+      sections: [{ id: "sec_1", role: "verse", startMs: 0, endMs: 12_000, avgEnergy: 0.5 }],
+    },
+    rawLyrics: lrc,
+    userBundles: [],
+    userTemplates: [],
+    preferredBundleId: "builtin_bnd_midnight_indie_noir",
+    windowStartMs: 0,
+    windowEndMs: 12_000,
+  });
+
+  const textTrack = built.timeline.tracks.find((t) => t.id === "trk_text")!;
+  assert.equal(textTrack.clips[0].startMs, 0);
+  assert.equal(textTrack.clips[0].endMs, 4_500);
+  assert.equal(textTrack.clips[0].params.role, "intro");
+  assert.equal(textTrack.clips[0].params.kineticIsEndTag, true);
+  assert.equal(textTrack.clips[0].params.designShowGrid, false);
+  assert.equal(textTrack.clips[0].params.designShowCornerMarks, false);
+  assert.ok(textTrack.clips[0].id.endsWith("_txt_intro"));
+  assert.equal(built.designSystem.showGrid, false);
+  assert.equal(built.designSystem.showCornerMarks, false);
+});

@@ -1,5 +1,5 @@
 import type { AudioSongProfile, TargetReelDuration, VibeOverride } from "../schemas/director.ts";
-import type { PairedBundle, TemplateItem } from "../schemas/template.ts";
+import type { BundleAccentRule, BundleDesignSystem, PairedBundle, TemplateItem } from "../schemas/template.ts";
 import type {
   KineticClipMeta,
   KineticComposition,
@@ -12,6 +12,7 @@ import {
   BUILTIN_BUNDLES,
   mergeBundlesWithBuiltins,
   mergeTemplatesWithBuiltins,
+  resolveBundleDesignSystem,
 } from "./builtinBundles.ts";
 import { findBestBundleMatches } from "./directorTools.ts";
 import { DEFAULT_TRACK_IDS, createDefaultTimelineState } from "./patchEngine.ts";
@@ -30,6 +31,10 @@ export const DROP_FLASH_COOLDOWN_MS = 2_000;
 export const MIN_KINETIC_HIT_MS = 900;
 export const MAX_KINETIC_HIT_MS = 3_200;
 export const MAX_SNAP_DISTANCE_MS = 450;
+export const MAX_TRAILING_HOLD_MS = 4_500;
+export const TRAIL_LYRIC_CAP_MS = 3_800;
+export const MIN_END_TAG_MS = 2_000;
+export const MIN_OPENING_TITLE_MS = 3_000;
 
 export interface KineticHit {
   index: number;
@@ -40,10 +45,14 @@ export interface KineticHit {
   composition: KineticComposition;
   accentWordIndex: number;
   isDropFlash: boolean;
+  isEndTag?: boolean;
+  isOpeningTitle?: boolean;
 }
 
 export interface SplitLyricsOptions {
   dropRangesMs?: Array<{ startMs: number; endMs: number }>;
+  accentRule?: BundleAccentRule;
+  trackTitle?: string;
 }
 
 const STOPWORDS = new Set([
@@ -74,7 +83,196 @@ const STOPWORDS = new Set([
   "our",
   "this",
   "that",
+  "i",
+  "you",
+  "we",
+  "me",
+  "they",
+  "he",
+  "she",
+  "so",
+  "if",
 ]);
+
+const ACTION_VERBS = new Set([
+  "be", "feel", "see", "watch", "burn", "fade", "fall", "break", "run", "hold",
+  "bleed", "fly", "crash", "shine", "wait", "lose", "find", "know", "need", "want",
+  "love", "hate", "stay", "leave", "keep", "drop", "rise", "cry", "die", "live",
+  "dream", "think", "remember", "forget", "hide", "chase", "stand", "move", "turn",
+  "glow", "hurt", "breathe", "drive", "wake", "sleep", "let", "give", "take", "make",
+  "look", "listen", "hear", "whisper", "scream", "collide", "flicker", "pull", "push",
+  "slip", "drift", "sink", "swim", "dance", "touch", "reach", "save", "reach",
+]);
+
+const CONTRAST_WORDS = new Set([
+  "never", "nothing", "only", "always", "before", "after", "still", "dark", "light",
+  "shadow", "shadows", "mirror", "glass", "cold", "warm", "over", "alone", "away",
+  "empty", "broken", "quiet", "gone", "inside", "outside", "apart", "together",
+  "tonight", "forever", "under", "through", "between", "without", "nobody", "everywhere",
+  "nowhere", "burning", "fading", "falling", "end", "beginning", "same", "different",
+]);
+
+function normalizeEndTagTitle(raw?: string | null): string {
+  if (!raw) return "";
+  const cleaned = raw
+    .replace(/\.[^.]+$/, "")
+    .replace(
+      /[\[(][^\]\)]*(?:vidssave|y2mate|official|lyric|audio|video|hd|4k|mp3|m4a)[^\]\)]*[\])]/gi,
+      " "
+    )
+    .replace(/[_-]+/g, " ")
+    .replace(
+      /\b(?:vidssave(?:\.com)?|y2mate(?:\.[a-z]+)?|official\s*(?:music\s*)?(?:video|audio)|lyric\s*video)\b/gi,
+      " "
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned ? cleaned.slice(0, 36) : "";
+}
+
+function appendTrailingEndTagIfNeeded(
+  hits: KineticHit[],
+  windowDurMs: number,
+  options?: SplitLyricsOptions
+): void {
+  if (hits.length === 0) return;
+  const lastIdx = hits.length - 1;
+  const lastHit = hits[lastIdx];
+  const trailingDur = windowDurMs - lastHit.startMs;
+  if (trailingDur <= MAX_TRAILING_HOLD_MS) return;
+
+  const endTagTitle = normalizeEndTagTitle(options?.trackTitle);
+  const cappedVocalEnd = Math.min(windowDurMs, lastHit.startMs + TRAIL_LYRIC_CAP_MS);
+  const remainingTail = windowDurMs - cappedVocalEnd;
+
+  if (endTagTitle && remainingTail >= MIN_END_TAG_MS) {
+    lastHit.endMs = cappedVocalEnd;
+    hits.push({
+      index: hits.length,
+      total: lastHit.total,
+      text: endTagTitle,
+      startMs: cappedVocalEnd,
+      endMs: windowDurMs,
+      composition: "hero-center",
+      accentWordIndex: 0,
+      isDropFlash: false,
+      isEndTag: true,
+    });
+  } else {
+    lastHit.endMs = Math.min(windowDurMs, lastHit.startMs + MAX_TRAILING_HOLD_MS);
+  }
+}
+
+function prependOpeningTitleIfNeeded(
+  hits: KineticHit[],
+  options?: SplitLyricsOptions
+): void {
+  if (hits.length === 0) return;
+  const firstStartMs = hits[0].startMs;
+  if (firstStartMs < MIN_OPENING_TITLE_MS) return;
+
+  const titleText = normalizeEndTagTitle(options?.trackTitle);
+  if (!titleText) return;
+
+  hits.unshift({
+    index: 0,
+    total: hits[0].total,
+    text: titleText,
+    startMs: 0,
+    endMs: firstStartMs,
+    composition: "hero-center",
+    accentWordIndex: 0,
+    isDropFlash: false,
+    isEndTag: true,
+    isOpeningTitle: true,
+  });
+}
+
+/**
+ * Balances multi-word lyric lines across 2–4 natural lines via exact DP so rendered
+ * preview and export frames never leave a dangling 1-word trailing orphan (<= 4 chars),
+ * e.g. "I tried to put it out for you to get" -> "I tried to\nput it out for\nyou to get".
+ */
+export function balanceLyricLines(text: string, targetMaxChars = 16): string {
+  const safeTarget = Math.max(10, Math.round(targetMaxChars));
+  const paragraphs = text.replace(/\r\n/g, "\n").split("\n");
+  const balancedParagraphs: string[] = [];
+
+  for (const para of paragraphs) {
+    const trimmed = para.trim();
+    if (!trimmed) continue;
+    const words = trimmed.split(/\s+/).filter(Boolean);
+    if (words.length <= 3 || trimmed.length <= safeTarget) {
+      balancedParagraphs.push(words.join(" "));
+      continue;
+    }
+
+    const n = words.length;
+    const prefixLen = new Array<number>(n + 1).fill(0);
+    for (let i = 0; i < n; i++) {
+      prefixLen[i + 1] = prefixLen[i] + words[i].length + (i > 0 ? 1 : 0);
+    }
+    const lineLen = (from: number, to: number): number =>
+      prefixLen[to] - prefixLen[from] - (from > 0 ? 1 : 0);
+
+    const minLines = Math.max(2, Math.ceil(trimmed.length / safeTarget));
+    const lineCount = Math.min(4, n, minLines);
+    const idealLen = trimmed.length / lineCount;
+
+    const dp: number[][] = Array.from({ length: lineCount + 1 }, () =>
+      new Array<number>(n + 1).fill(Infinity)
+    );
+    const splitAt: number[][] = Array.from({ length: lineCount + 1 }, () =>
+      new Array<number>(n + 1).fill(0)
+    );
+    dp[0][0] = 0;
+
+    for (let k = 1; k <= lineCount; k++) {
+      for (let end = k; end <= n; end++) {
+        for (let start = k - 1; start < end; start++) {
+          if (!Number.isFinite(dp[k - 1][start])) continue;
+          const segWordCount = end - start;
+          const len = lineLen(start, end);
+          const isFinalLine = k === lineCount;
+          const isFirstLine = k === 1;
+
+          let cost = Math.pow(len - idealLen, 2);
+          if (len > Math.max(safeTarget + 2, idealLen + 6)) {
+            cost += 400 + Math.pow(len - (safeTarget + 2), 2) * 10;
+          }
+          if (isFinalLine && segWordCount === 1) {
+            cost += len <= 4 ? 2500 : 600;
+          }
+          if (isFirstLine && !isFinalLine && segWordCount === 1 && len <= 2) {
+            cost += 180;
+          }
+
+          const totalCost = dp[k - 1][start] + cost;
+          if (totalCost < dp[k][end]) {
+            dp[k][end] = totalCost;
+            splitAt[k][end] = start;
+          }
+        }
+      }
+    }
+
+    if (!Number.isFinite(dp[lineCount][n])) {
+      balancedParagraphs.push(words.join(" "));
+      continue;
+    }
+
+    const lines: string[] = [];
+    let cursor = n;
+    for (let k = lineCount; k >= 1; k--) {
+      const start = splitAt[k][cursor];
+      lines.unshift(words.slice(start, cursor).join(" "));
+      cursor = start;
+    }
+    balancedParagraphs.push(lines.join("\n"));
+  }
+
+  return balancedParagraphs.length > 0 ? balancedParagraphs.join("\n") : text.trim();
+}
 
 /**
  * Cleans pasted lyrics by removing empty lines, section tags like [Chorus] / [Verse 1],
@@ -140,7 +338,8 @@ export function countLrcTimestampedLines(rawText: string): number {
 
 /**
  * Parses `[MM:SS.xx]` / `[MM:SS]` LRC-synced lyrics into exact vocal-timed KineticHits
- * relative to `[windowStartMs, windowEndMs]`.
+ * relative to `[windowStartMs, windowEndMs]`, carrying over any line active at `windowStartMs`
+ * so frame 1 is never blank while vocals play.
  */
 export function parseLrcLyrics(
   rawText: string,
@@ -186,11 +385,18 @@ export function parseLrcLyrics(
   const windowDurMs = Math.max(200, winEnd - winStart);
 
   const inWindow = parsed.filter((entry) => entry.absMs >= winStart && entry.absMs < winEnd);
-  if (inWindow.length === 0) return [];
+  const activeBeforeWindow = [...parsed].reverse().find((entry) => entry.absMs < winStart);
+  const effectiveEntries =
+    activeBeforeWindow &&
+    (inWindow.length === 0 || inWindow[0].absMs - winStart >= 350)
+      ? [{ absMs: winStart, text: activeBeforeWindow.text }, ...inWindow]
+      : inWindow;
+
+  if (effectiveEntries.length === 0) return [];
 
   const startsMs: number[] = [];
-  for (let i = 0; i < inWindow.length; i++) {
-    const rawRel = Math.max(0, inWindow[i].absMs - winStart);
+  for (let i = 0; i < effectiveEntries.length; i++) {
+    const rawRel = Math.max(0, effectiveEntries[i].absMs - winStart);
     const clampedRel =
       i === 0
         ? Math.min(windowDurMs - 200, rawRel)
@@ -202,10 +408,11 @@ export function parseLrcLyrics(
   const isInDropRange = (ms: number): boolean =>
     dropRanges.some((r) => ms >= r.startMs && ms <= r.endMs);
 
-  const total = inWindow.length;
+  const total = effectiveEntries.length;
   const hits: KineticHit[] = [];
   let prevComp: KineticComposition | null = null;
   let lastFlashMs = -DROP_FLASH_COOLDOWN_MS - 1;
+  const recentAccents: string[] = [];
 
   for (let i = 0; i < total; i++) {
     const startMs = startsMs[i];
@@ -228,18 +435,34 @@ export function parseLrcLyrics(
       lastFlashMs = startMs;
     }
 
+    const accentWordIndex = chooseAccentWordIndex(
+      effectiveEntries[i].text,
+      options?.accentRule ?? "contrast-word",
+      recentAccents
+    );
+    const hitWords = effectiveEntries[i].text.split(/\s+/).filter(Boolean);
+    const chosenBare = (hitWords[accentWordIndex] ?? "")
+      .replace(/^[^a-zA-Z0-9]+|[^a-zA-Z0-9]+$/g, "")
+      .toLowerCase();
+    if (chosenBare) {
+      recentAccents.push(chosenBare);
+      if (recentAccents.length > 3) recentAccents.shift();
+    }
+
     hits.push({
       index: i,
       total,
-      text: inWindow[i].text,
+      text: effectiveEntries[i].text,
       startMs,
       endMs,
       composition: comp,
-      accentWordIndex: chooseAccentWordIndex(inWindow[i].text),
+      accentWordIndex,
       isDropFlash,
     });
   }
 
+  appendTrailingEndTagIfNeeded(hits, windowDurMs, options);
+  prependOpeningTitleIfNeeded(hits, options);
   return hits;
 }
 
@@ -283,17 +506,50 @@ function chunkCleanedLine(line: string): string[] {
   return chunks;
 }
 
-function chooseAccentWordIndex(text: string): number {
+function looksLikeVerb(bare: string): boolean {
+  if (!bare) return false;
+  if (ACTION_VERBS.has(bare)) return true;
+  const stem = bare.replace(/(?:ing|ed|es|s)$/, "");
+  if (stem.length >= 2 && ACTION_VERBS.has(stem)) return true;
+  if (bare.endsWith("ing") && bare.length >= 5 && !STOPWORDS.has(bare)) return true;
+  return false;
+}
+
+export function chooseAccentWordIndex(
+  text: string,
+  accentRule: BundleAccentRule = "contrast-word",
+  recentAccents: string[] = []
+): number {
   const words = text.split(/\s+/).filter(Boolean);
   if (words.length <= 1) return 0;
 
-  let bestIdx = words.length - 1;
-  let bestScore = -1;
+  let bestIdx = 0;
+  let bestScore = -Infinity;
 
   for (let i = 0; i < words.length; i++) {
     const bare = words[i].replace(/^[^a-zA-Z0-9]+|[^a-zA-Z0-9]+$/g, "").toLowerCase();
     const isStop = STOPWORDS.has(bare);
-    const score = (isStop ? 0 : 20) + bare.length + (i === words.length - 1 ? 2 : 0);
+    const isRepeated = bare.length > 0 && recentAccents.includes(bare);
+    const isVerb = looksLikeVerb(bare);
+    const isContrast = CONTRAST_WORDS.has(bare);
+
+    let score = isStop ? -10 : 12 + Math.min(10, bare.length);
+    if (accentRule === "verbs-only") {
+      if (isVerb) score += 26;
+      else if (isContrast) score += 8;
+    } else if (accentRule === "contrast-word") {
+      if (isContrast) score += 24;
+      else if (isVerb) score += 12;
+    } else {
+      // "keyword": prioritize distinctive longer nouns/subjects over filler or trailing pronouns
+      score += Math.min(12, bare.length * 1.4);
+      if (isContrast) score += 6;
+    }
+
+    if (isRepeated) {
+      score -= 14;
+    }
+
     if (score > bestScore) {
       bestScore = score;
       bestIdx = i;
@@ -406,6 +662,7 @@ export function splitLyricsToBeatHits(
   const hits: KineticHit[] = [];
   let prevComp: KineticComposition | null = null;
   let lastFlashMs = -DROP_FLASH_COOLDOWN_MS - 1;
+  const recentAccents: string[] = [];
 
   for (let i = 0; i < total; i++) {
     const startMs = startsMs[i];
@@ -443,6 +700,20 @@ export function splitLyricsToBeatHits(
       lastFlashMs = startMs;
     }
 
+    const accentWordIndex = chooseAccentWordIndex(
+      textChunks[i],
+      options?.accentRule ?? "contrast-word",
+      recentAccents
+    );
+    const chunkWords = textChunks[i].split(/\s+/).filter(Boolean);
+    const chosenBare = (chunkWords[accentWordIndex] ?? "")
+      .replace(/^[^a-zA-Z0-9]+|[^a-zA-Z0-9]+$/g, "")
+      .toLowerCase();
+    if (chosenBare) {
+      recentAccents.push(chosenBare);
+      if (recentAccents.length > 3) recentAccents.shift();
+    }
+
     hits.push({
       index: i,
       total,
@@ -450,11 +721,13 @@ export function splitLyricsToBeatHits(
       startMs,
       endMs,
       composition: comp,
-      accentWordIndex: chooseAccentWordIndex(textChunks[i]),
+      accentWordIndex,
       isDropFlash,
     });
   }
 
+  appendTrailingEndTagIfNeeded(hits, safeWindowMs, options);
+  prependOpeningTitleIfNeeded(hits, options);
   return hits;
 }
 
@@ -522,6 +795,7 @@ export interface BuildKineticTimelineInput {
 export interface BuildKineticTimelineResult {
   timeline: TimelineState;
   bundle: PairedBundle;
+  designSystem: BundleDesignSystem;
   presetId: string;
   paletteHex: string[];
   moodTags: string[];
@@ -566,6 +840,7 @@ export function buildKineticTimeline(input: BuildKineticTimelineInput): BuildKin
     String(typeTpl?.params.presetId ?? typeTpl?.name ?? bundle.name),
     String(typeTpl?.params.fontFamilyGuess ?? "")
   );
+  const designSystem = resolveBundleDesignSystem(bundle, preset.id);
 
   let windowStartMs = 0;
   let windowEndMs = 15_000;
@@ -628,10 +903,17 @@ export function buildKineticTimeline(input: BuildKineticTimelineInput): BuildKin
     }
   }
 
+  const endTagTitle = input.audioProfile?.fileName ?? bundle.name;
   const hasLrcTimestamps = countLrcTimestampedLines(input.rawLyrics) >= 2;
+  const splitOptions: SplitLyricsOptions = {
+    dropRangesMs,
+    accentRule: designSystem.accentRule,
+    trackTitle: endTagTitle,
+  };
   const hits = hasLrcTimestamps
-    ? parseLrcLyrics(input.rawLyrics, windowStartMs, windowEndMs, { dropRangesMs })
-    : splitLyricsToBeatHits(input.rawLyrics, shiftedBeatsMs, durationMs, { dropRangesMs });
+    ? parseLrcLyrics(input.rawLyrics, windowStartMs, windowEndMs, splitOptions)
+    : splitLyricsToBeatHits(input.rawLyrics, shiftedBeatsMs, durationMs, splitOptions);
+
   const base =
     input.existingTimeline.tracks.length > 0
       ? input.existingTimeline
@@ -642,30 +924,47 @@ export function buildKineticTimeline(input: BuildKineticTimelineInput): BuildKin
   const colorHex =
     typeof typeTpl?.params.colorHex === "string" && typeTpl.params.colorHex.trim()
       ? typeTpl.params.colorHex
-      : preset.fillHex;
+      : designSystem.palette.ink || preset.fillHex;
   const accentColorHex =
     typeof typeTpl?.params.accentColorHex === "string" && typeTpl.params.accentColorHex.trim()
       ? typeTpl.params.accentColorHex
-      : preset.accentHex;
+      : designSystem.palette.accent || preset.accentHex;
 
   const textClips: TimelineClip[] = hits.map((hit) => {
+    const isCard = Boolean(hit.isEndTag || hit.isOpeningTitle);
     const kineticMeta: KineticClipMeta = {
       composition: hit.composition,
       index: hit.index,
       total: hit.total,
       isDropFlash: hit.isDropFlash,
       accentWordIndex: hit.accentWordIndex,
+      ...(isCard ? { isEndTag: true } : {}),
     };
-    const roleHint = hit.isDropFlash ? "drop" : hit.index === 0 ? "hook" : "verse";
-    const animationStyle =
-      hit.composition === "left-rule" || hit.composition === "corner-stack"
+    const roleHint = hit.isOpeningTitle
+      ? "intro"
+      : hit.isEndTag
+        ? "outro"
+        : hit.isDropFlash
+          ? "drop"
+          : hit.index === 0
+            ? "hook"
+            : "verse";
+    const animationStyle = isCard
+      ? "mask-rise"
+      : hit.composition === "left-rule" || hit.composition === "corner-stack"
         ? "mask-rise"
         : hit.composition === "split-wipe"
           ? "word-pop"
           : preset.defaultAnimation;
+    const clipId = hit.isOpeningTitle
+      ? `${prefix}_txt_intro`
+      : hit.isEndTag
+        ? `${prefix}_txt_outro`
+        : `${prefix}_txt_${hit.index}`;
+    const displayText = isCard ? hit.text : balanceLyricLines(hit.text);
 
     return {
-      id: `${prefix}_txt_${hit.index}`,
+      id: clipId,
       trackId: DEFAULT_TRACK_IDS.text,
       label: hit.text.slice(0, 36),
       startMs: hit.startMs,
@@ -675,14 +974,14 @@ export function buildKineticTimeline(input: BuildKineticTimelineInput): BuildKin
       lockedFields: [],
       fieldSource: { sampleText: "user", presetId: "default" },
       params: {
-        sampleText: hit.text,
+        sampleText: displayText,
         role: roleHint,
         presetId: preset.id,
         fontFamilyGuess: preset.fontFamily,
         fontWeight,
         colorHex,
         accentColorHex,
-        relativeScale: hit.isDropFlash ? 0.082 : 0.072,
+        relativeScale: isCard ? 0.056 : hit.isDropFlash ? 0.082 : 0.072,
         textTransform: preset.uppercase ? "uppercase" : "none",
         animationStyle,
         kineticComposition: hit.composition,
@@ -690,6 +989,16 @@ export function buildKineticTimeline(input: BuildKineticTimelineInput): BuildKin
         kineticTotal: hit.total,
         kineticDropFlash: hit.isDropFlash,
         kineticAccentWordIndex: hit.accentWordIndex,
+        kineticIsEndTag: isCard,
+        ...(hit.isOpeningTitle ? { kineticIsOpeningTitle: true } : {}),
+        designBgStyle: designSystem.bgStyle,
+        designShowGrid: designSystem.showGrid,
+        designShowCornerMarks: designSystem.showCornerMarks,
+        designTransition: designSystem.transition,
+        designAccentRule: designSystem.accentRule,
+        designMotionCurve: designSystem.motionCurve,
+        designGroundHex: designSystem.palette.ground,
+        designSecondaryWashHex: designSystem.palette.secondaryWash,
       },
     };
   });
@@ -698,7 +1007,7 @@ export function buildKineticTimeline(input: BuildKineticTimelineInput): BuildKin
   if (sfxTpl) {
     let lastSfxMs = -4_000;
     for (const hit of hits) {
-      if (!hit.isDropFlash || hit.startMs - lastSfxMs < 3_500) continue;
+      if (hit.isEndTag || hit.isOpeningTitle || !hit.isDropFlash || hit.startMs - lastSfxMs < 3_500) continue;
       const cat = String(sfxTpl.params.category ?? "impact");
       const sfxDur = Number(sfxTpl.defaultDurationMs) || 420;
       sfxClips.push({
@@ -724,29 +1033,35 @@ export function buildKineticTimeline(input: BuildKineticTimelineInput): BuildKin
     }
   }
 
-  const fxClips: TimelineClip[] = filterTpl
-    ? [
-        {
-          id: `${prefix}_flt_0`,
-          trackId: DEFAULT_TRACK_IDS.fx,
-          label: filterTpl.name,
-          startMs: 0,
-          endMs: durationMs,
-          templateId: filterTpl.id,
-          lockedFields: [],
-          fieldSource: { label: "default" },
-          params: {
-            label: String(filterTpl.params.label ?? filterTpl.name),
-            brightness: typeof filterTpl.params.brightness === "number" ? filterTpl.params.brightness : 1,
-            contrast: typeof filterTpl.params.contrast === "number" ? filterTpl.params.contrast : 1.08,
-            saturation: typeof filterTpl.params.saturation === "number" ? filterTpl.params.saturation : 0.95,
-            vignette: typeof filterTpl.params.vignette === "number" ? filterTpl.params.vignette : 0.24,
-            grain: typeof filterTpl.params.grain === "number" ? filterTpl.params.grain : 0.14,
-            blurPx: 0,
-          },
-        },
-      ]
-    : [];
+  const fxClips: TimelineClip[] = [
+    {
+      id: `${prefix}_flt_0`,
+      trackId: DEFAULT_TRACK_IDS.fx,
+      label: filterTpl?.name ?? bundle.name,
+      startMs: 0,
+      endMs: durationMs,
+      ...(filterTpl ? { templateId: filterTpl.id } : {}),
+      lockedFields: [],
+      fieldSource: { label: "default" },
+      params: {
+        label: String(filterTpl?.params.label ?? filterTpl?.name ?? bundle.name),
+        brightness: typeof filterTpl?.params.brightness === "number" ? filterTpl.params.brightness : 1,
+        contrast: typeof filterTpl?.params.contrast === "number" ? filterTpl.params.contrast : 1.08,
+        saturation: typeof filterTpl?.params.saturation === "number" ? filterTpl.params.saturation : 0.95,
+        vignette: typeof filterTpl?.params.vignette === "number" ? filterTpl.params.vignette : 0.24,
+        grain: typeof filterTpl?.params.grain === "number" ? filterTpl.params.grain : 0.14,
+        blurPx: 0,
+        designBgStyle: designSystem.bgStyle,
+        designShowGrid: designSystem.showGrid,
+        designShowCornerMarks: designSystem.showCornerMarks,
+        designTransition: designSystem.transition,
+        designAccentRule: designSystem.accentRule,
+        designMotionCurve: designSystem.motionCurve,
+        designGroundHex: designSystem.palette.ground,
+        designSecondaryWashHex: designSystem.palette.secondaryWash,
+      },
+    },
+  ];
 
   const nextTracks: TimelineTrack[] = base.tracks.map((track) => {
     if (track.locked) return track;
@@ -768,19 +1083,17 @@ export function buildKineticTimeline(input: BuildKineticTimelineInput): BuildKin
     tracks: nextTracks,
   };
 
-  const resolvedPalette =
-    typeTpl?.paletteHex && typeTpl.paletteHex.length > 0
-      ? typeTpl.paletteHex
-      : [
-          "#0B0D12",
-          preset.accentHex,
-          preset.fillHex,
-          TYPOGRAPHY_PRESETS[preset.id]?.accentHex ?? preset.accentHex,
-        ];
+  const resolvedPalette = [
+    designSystem.palette.ground,
+    designSystem.palette.secondaryWash,
+    designSystem.palette.accent,
+    designSystem.palette.ink,
+  ];
 
   return {
     timeline,
     bundle,
+    designSystem,
     presetId: preset.id,
     paletteHex: resolvedPalette,
     moodTags: bundle.moodTags,

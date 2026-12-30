@@ -76,6 +76,37 @@ export interface CompatibilityBreakdown {
   coverageScore: number;   // 0..100
 }
 
+export type BundleBgStyle =
+  | "organic-wash"
+  | "editorial-grain"
+  | "brutalist-sweep"
+  | "terminal-matrix";
+
+export type BundleTransitionStyle =
+  | "mask-slide"
+  | "hard-cut-flash"
+  | "soft-dissolve"
+  | "typewriter-snap";
+
+export type BundleAccentRule = "verbs-only" | "contrast-word" | "keyword";
+
+export type BundleMotionCurve = "editorial-ease" | "snappy-spring" | "linear-type";
+
+export interface BundleDesignSystem {
+  palette: {
+    ground: string;
+    secondaryWash: string;
+    ink: string;
+    accent: string;
+  };
+  bgStyle: BundleBgStyle;
+  showGrid: boolean;
+  showCornerMarks: boolean;
+  transition: BundleTransitionStyle;
+  accentRule: BundleAccentRule;
+  motionCurve: BundleMotionCurve;
+}
+
 export interface PairedBundle {
   id: string;
   schemaVersion: "2.0.0";
@@ -94,6 +125,7 @@ export interface PairedBundle {
     sfxIds: string[];
     atmosphereId?: string;
   };
+  designSystem?: BundleDesignSystem;
   compatibilityScore: number;
   scoreBreakdown: CompatibilityBreakdown;
   lockedFields: string[];

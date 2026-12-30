@@ -4,6 +4,8 @@ import type { TimelineState } from "./timeline.ts";
 import type { VideoAnalysis } from "./videoAnalysis.ts";
 import type { EditingSkillCard, SwipeEntry } from "./growth.ts";
 import type { SavedDirectorPlan } from "./director.ts";
+import type { VoiceProfile } from "../core/voiceHumanizer.ts";
+import { sanitizeVoiceProfile } from "../core/voiceHumanizer.ts";
 
 export interface VaultExportPayload {
   format: "framevault-vault";
@@ -16,6 +18,7 @@ export interface VaultExportPayload {
   editingSkills?: EditingSkillCard[];
   swipeEntries?: SwipeEntry[];
   directorPlans?: SavedDirectorPlan[];
+  voiceProfile?: VoiceProfile;
 }
 
 const VALID_CATEGORIES = new Set<TemplateCategory>([
@@ -214,6 +217,10 @@ export function validateVaultExportPayload(
           Array.isArray(p.blueprint.segments)
       )
     : undefined;
+  const voiceProfile =
+    obj.voiceProfile && typeof obj.voiceProfile === "object"
+      ? sanitizeVoiceProfile(obj.voiceProfile)
+      : undefined;
   return {
     ok: true,
     payload: {
@@ -227,6 +234,7 @@ export function validateVaultExportPayload(
       ...(editingSkills ? { editingSkills } : {}),
       ...(swipeEntries ? { swipeEntries } : {}),
       ...(directorPlans ? { directorPlans } : {}),
+      ...(voiceProfile ? { voiceProfile } : {}),
     },
   };
 }

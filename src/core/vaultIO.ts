@@ -3,6 +3,8 @@ import type { TimelineClip, TimelineState } from "../schemas/timeline";
 import type { VideoAnalysis } from "../schemas/videoAnalysis";
 import type { EditingSkillCard, SwipeEntry } from "../schemas/growth";
 import type { SavedDirectorPlan } from "../schemas/director";
+import type { VoiceProfile } from "./voiceHumanizer";
+import { hasVoiceProfileContent, sanitizeVoiceProfile } from "./voiceHumanizer";
 import { sanitizeTimelineState, validateVaultExportPayload } from "../schemas/validators";
 import type { VaultExportPayload } from "../schemas/validators";
 
@@ -13,9 +15,11 @@ export function serializeVaultExport(
   editingSkills?: EditingSkillCard[],
   swipeEntries?: SwipeEntry[],
   directorPlans?: SavedDirectorPlan[],
-  timeline?: TimelineState
+  timeline?: TimelineState,
+  voiceProfile?: VoiceProfile
 ): string {
   const sanitizedTimeline = timeline ? sanitizeTimelineState(timeline) : undefined;
+  const cleanVoice = hasVoiceProfileContent(voiceProfile) ? sanitizeVoiceProfile(voiceProfile) : undefined;
   const payload: VaultExportPayload = {
     format: "framevault-vault",
     schemaVersion: "2.0.0",
@@ -27,6 +31,7 @@ export function serializeVaultExport(
     ...(editingSkills && editingSkills.length > 0 ? { editingSkills } : {}),
     ...(swipeEntries && swipeEntries.length > 0 ? { swipeEntries } : {}),
     ...(directorPlans && directorPlans.length > 0 ? { directorPlans } : {}),
+    ...(cleanVoice ? { voiceProfile: cleanVoice } : {}),
   };
   return JSON.stringify(payload, null, 2);
 }
@@ -89,7 +94,8 @@ export function mergeVaultData(
   existingSkills: EditingSkillCard[] = [],
   existingSwipe: SwipeEntry[] = [],
   existingPlans: SavedDirectorPlan[] = [],
-  existingTimeline?: TimelineState
+  existingTimeline?: TimelineState,
+  existingVoiceProfile?: VoiceProfile
 ): {
   templates: TemplateItem[];
   bundles: PairedBundle[];
@@ -98,6 +104,7 @@ export function mergeVaultData(
   editingSkills: EditingSkillCard[];
   swipeEntries: SwipeEntry[];
   directorPlans: SavedDirectorPlan[];
+  voiceProfile?: VoiceProfile;
   addedTemplates: number;
   updatedTemplates: number;
   skippedLockedTemplates: number;
@@ -195,6 +202,12 @@ export function mergeVaultData(
     };
   }
 
+  const mergedVoiceProfile = hasVoiceProfileContent(existingVoiceProfile)
+    ? sanitizeVoiceProfile(existingVoiceProfile)
+    : hasVoiceProfileContent(incoming.voiceProfile)
+      ? sanitizeVoiceProfile(incoming.voiceProfile)
+      : undefined;
+
   return {
     templates: Array.from(tplMap.values()),
     bundles: Array.from(bundleMap.values()),
@@ -203,6 +216,7 @@ export function mergeVaultData(
     editingSkills: Array.from(skillMap.values()),
     swipeEntries: Array.from(swipeMap.values()),
     directorPlans: Array.from(planMap.values()),
+    ...(mergedVoiceProfile ? { voiceProfile: mergedVoiceProfile } : {}),
     addedTemplates,
     updatedTemplates,
     skippedLockedTemplates,

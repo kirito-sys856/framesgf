@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { PairedBundle, TemplateItem } from "../../schemas/template.ts";
 import type { VideoAnalysis } from "../../schemas/videoAnalysis.ts";
 import type { EditingSkillCard, SwipeEntry } from "../../schemas/growth.ts";
+import type { VoiceProfile } from "../../core/voiceHumanizer.ts";
 import { HookLibraryPanel } from "./HookLibraryPanel.tsx";
 import { CaptionLinterPanel } from "./CaptionLinterPanel.tsx";
 import { SwipeFilePanel } from "./SwipeFilePanel.tsx";
@@ -17,6 +18,8 @@ interface UploadDeskViewProps {
   templates: TemplateItem[];
   editingSkills: EditingSkillCard[];
   swipeEntries: SwipeEntry[];
+  voiceProfile?: VoiceProfile;
+  onChangeVoiceProfile?: (next: VoiceProfile) => void;
   onAddSkill: (skill: EditingSkillCard) => void;
   onDeleteSkill: (id: string) => void;
   onAddSwipe: (entry: SwipeEntry) => void;
@@ -38,6 +41,8 @@ export function UploadDeskView({
   templates,
   editingSkills,
   swipeEntries,
+  voiceProfile,
+  onChangeVoiceProfile,
   onAddSkill,
   onDeleteSkill,
   onAddSwipe,
@@ -113,7 +118,12 @@ export function UploadDeskView({
       )}
 
       {section === "linter" && (
-        <CaptionLinterPanel value={captionDraft} onChange={setCaptionDraft} />
+        <CaptionLinterPanel
+          value={captionDraft}
+          onChange={setCaptionDraft}
+          voiceProfile={voiceProfile}
+          onChangeVoiceProfile={onChangeVoiceProfile}
+        />
       )}
 
       {section === "swipe" && (

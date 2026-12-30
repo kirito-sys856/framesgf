@@ -41,6 +41,9 @@ import { ClipInspector } from "./ClipInspector.tsx";
 import { ChatAutoEditor } from "./ChatAutoEditor.tsx";
 import { ExportVideoDrawer } from "./ExportVideoDrawer.tsx";
 import { MediaSearchDrawer } from "./MediaSearchDrawer.tsx";
+import { TimelineToolsPanel } from "./TimelineToolsPanel.tsx";
+import { runTimelineQc } from "../../core/timelineQc.ts";
+import type { RetentionCsvResult } from "../../core/retentionCsv.ts";
 
 export interface SessionSongAsset {
   fileName: string;
@@ -144,13 +147,19 @@ export function TimelineEditorView({
   }, [defaultAspectRatio]);
 
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
-  const [rightTab, setRightTab] = useState<"inspector" | "chat">("chat");
+  const [rightTab, setRightTab] = useState<"inspector" | "chat" | "qc">("chat");
+  const [retentionResult, setRetentionResult] = useState<RetentionCsvResult | null>(null);
   const [feedback, setFeedback] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
   const [libraryFilter, setLibraryFilter] = useState<string>("all");
   const [libraryQuery, setLibraryQuery] = useState("");
   const [libraryVisibleCount, setLibraryVisibleCount] = useState(36);
   const [showExportDrawer, setShowExportDrawer] = useState(false);
   const [showMediaDrawer, setShowMediaDrawer] = useState(false);
+
+  const qcBadgeCount = useMemo(
+    () => runTimelineQc(timeline, rawMediaRegistry).summary.total,
+    [timeline, rawMediaRegistry]
+  );
 
   const [dragPreview, setDragPreview] = useState<{ clipId: string; startMs: number; endMs: number } | null>(null);
   const dragRef = useRef<DragSession | null>(null);
@@ -718,6 +727,12 @@ export function TimelineEditorView({
             rawMediaRegistry={rawMediaRegistry}
             onAttachBgMedia={onAttachBgMedia}
             onClearBgMedia={onClearBgMedia}
+            onJumpToClip={(clipId, startMs) => {
+              setSelectedClipId(clipId);
+              setRightTab("inspector");
+              playheadRef.current = startMs;
+              setPlayheadMs(startMs);
+            }}
           />
 
           {/* Transport bar */}
@@ -869,6 +884,25 @@ export function TimelineEditorView({
                       </span>
                     );
                   })}
+                  {retentionResult?.ok &&
+                    retentionResult.dropOffs.map((drop) => {
+                      const pct = Math.max(0, Math.min(100, (drop.startMs / Math.max(1, timeline.durationMs)) * 100));
+                      return (
+                        <button
+                          key={drop.id}
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            playheadRef.current = drop.startMs;
+                            setPlayheadMs(drop.startMs);
+                          }}
+                          title={`Retention drop-off: ${drop.label}`}
+                          aria-label={`Jump to retention drop-off ${drop.label}`}
+                          style={{ left: `${pct}%` }}
+                          className="absolute bottom-1 h-2 w-2 -translate-x-1/2 rounded-full bg-[#F87171] ring-1 ring-[#0B0D10] hover:scale-125"
+                        />
+                      );
+                    })}
                   <div
                     style={{ left: `${(playheadMs / Math.max(1, timeline.durationMs)) * 100}%` }}
                     className="pointer-events-none absolute inset-y-0 w-px bg-[#E5A93C]"
@@ -1105,26 +1139,35 @@ export function TimelineEditorView({
           </div>
         </div>
 
-        {/* Right sidebar: Inspector & Chat Auto-Editor */}
+        {/* Right sidebar: Inspector, Chat Auto-Editor & QC / EDL */}
         <div className="space-y-4">
-          <div className="grid grid-cols-2 gap-1 rounded-lg border border-[#242B35] bg-[#12161B] p-1">
+          <div className="grid grid-cols-3 gap-1 rounded-lg border border-[#242B35] bg-[#12161B] p-1">
             <button
               type="button"
               onClick={() => setRightTab("chat")}
-              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+              className={`rounded-md px-2 py-1.5 text-xs font-medium transition-colors ${
                 rightTab === "chat" ? "bg-[#222934] text-[#EEF1F5]" : "text-[#9AA4B2] hover:text-[#EEF1F5]"
               }`}
             >
-              Chat Editor
+              Chat
             </button>
             <button
               type="button"
               onClick={() => setRightTab("inspector")}
-              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+              className={`rounded-md px-2 py-1.5 text-xs font-medium transition-colors ${
                 rightTab === "inspector" ? "bg-[#222934] text-[#EEF1F5]" : "text-[#9AA4B2] hover:text-[#EEF1F5]"
               }`}
             >
               Inspector
+            </button>
+            <button
+              type="button"
+              onClick={() => setRightTab("qc")}
+              className={`rounded-md px-2 py-1.5 text-xs font-medium transition-colors ${
+                rightTab === "qc" ? "bg-[#222934] text-[#EEF1F5]" : "text-[#9AA4B2] hover:text-[#EEF1F5]"
+              }`}
+            >
+              QC / EDL{qcBadgeCount > 0 ? ` (${qcBadgeCount})` : ""}
             </button>
           </div>
 
@@ -1143,6 +1186,22 @@ export function TimelineEditorView({
                   setFeedback({ kind: "ok", text: `Applied AI patch: "${patch.summary}".` });
                 } else if (res.error) {
                   setFeedback({ kind: "error", text: res.error });
+                }
+              }}
+            />
+          ) : rightTab === "qc" ? (
+            <TimelineToolsPanel
+              timeline={timeline}
+              rawMediaRegistry={rawMediaRegistry}
+              retentionResult={retentionResult}
+              onRetentionResult={setRetentionResult}
+              onApplyPatch={onApplyPatch}
+              onJumpToTime={(startMs, clipId) => {
+                playheadRef.current = startMs;
+                setPlayheadMs(startMs);
+                if (clipId) {
+                  setSelectedClipId(clipId);
+                  setRightTab("inspector");
                 }
               }}
             />

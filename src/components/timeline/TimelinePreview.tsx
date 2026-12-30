@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ImagePlus, X } from "lucide-react";
+import { AlertTriangle, CheckCircle2, ImagePlus, Scan, X } from "lucide-react";
 import type { AspectRatio } from "../../schemas/common.ts";
 import type { TemplateItem } from "../../schemas/template.ts";
 import type { SessionRawMediaItem, TimelineClip, TimelineState, VisualMode } from "../../schemas/timeline.ts";
@@ -27,6 +27,7 @@ import {
   loadFontReady,
   resolveAmbientPalette,
   resolveKineticClipInfo,
+  resolveKineticDesignFromClips,
   resolvePureKineticPolarityColors,
   resolveTextAnimationStyle,
   setCanvasLetterSpacing,
@@ -38,6 +39,19 @@ import {
   buildPresetFontStack,
   resolveTypographyPreset,
 } from "../../core/typographyPresets.ts";
+import {
+  auditTimelineSafeZones,
+  getSafeZoneProfile,
+  measureCanvasOverlayRect,
+} from "../../core/safeZones.ts";
+import type { CanvasOverlayRect, SafeZonePlatform } from "../../core/safeZones.ts";
+
+const SAFE_ZONE_OPTIONS: ReadonlyArray<{ id: SafeZonePlatform; label: string }> = [
+  { id: "off", label: "Off" },
+  { id: "reels", label: "Reels" },
+  { id: "tiktok", label: "TikTok" },
+  { id: "shorts", label: "Shorts" },
+];
 
 export interface PreviewBackdropMeta {
   paletteHex?: string[];
@@ -66,6 +80,7 @@ interface TimelinePreviewProps {
   showTitleHud?: boolean;
   onAttachBgMedia?: (file: File) => void;
   onClearBgMedia?: () => void;
+  onJumpToClip?: (clipId: string, startMs: number) => void;
 }
 
 function getMotionTransform(clip: TimelineClip | undefined, progress: number, beatPulse: number): string {
@@ -123,6 +138,7 @@ export function TimelinePreview({
   showTitleHud = false,
   onAttachBgMedia,
   onClearBgMedia,
+  onJumpToClip,
 }: TimelinePreviewProps) {
   const activeVisualMode: VisualMode = visualMode ?? timeline.visualMode ?? "broll-type";
   const isPureKinetic = activeVisualMode === "pure-kinetic";
@@ -137,6 +153,9 @@ export function TimelinePreview({
   const [frameSize, setFrameSize] = useState({ width: 180, height: 320 });
   const [fontsReadyTick, setFontsReadyTick] = useState(0);
   const [failedMediaUrl, setFailedMediaUrl] = useState<string | null>(null);
+  // Safe-zone state stays strictly isolated inside TimelinePreview (never passed to canvas render or videoExporter).
+  const [safeZonePlatform, setSafeZonePlatform] = useState<SafeZonePlatform>("off");
+  const [canvasOverlayRect, setCanvasOverlayRect] = useState<CanvasOverlayRect | null>(null);
 
   // Measure actual frame dimensions so editorial typography & shrink-to-fit match export geometry
   useEffect(() => {
@@ -154,6 +173,55 @@ export function TimelinePreview({
     ro.observe(el);
     return () => ro.disconnect();
   }, [aspectRatio]);
+
+  // Track the actual rendered <canvas> rect relative to frameRef for drift-free safe-zone overlays.
+  useEffect(() => {
+    if (safeZonePlatform === "off") {
+      setCanvasOverlayRect(null);
+      return;
+    }
+    const canvasEl = canvasRef.current;
+    const containerEl = frameRef.current;
+    if (!canvasEl || !containerEl) return;
+
+    const syncOverlayRect = () => {
+      const cRect = canvasEl.getBoundingClientRect();
+      const fRect = containerEl.getBoundingClientRect();
+      const measured = measureCanvasOverlayRect(cRect, fRect);
+      if (!measured) {
+        setCanvasOverlayRect(null);
+        return;
+      }
+      // Intersect with the clipped viewport frame when Ken Burns scales the canvas in broll-type mode.
+      const left = Math.max(0, measured.left);
+      const top = Math.max(0, measured.top);
+      const right = Math.min(fRect.width, measured.left + measured.width);
+      const bottom = Math.min(fRect.height, measured.top + measured.height);
+      const width = Math.max(0, right - left);
+      const height = Math.max(0, bottom - top);
+      setCanvasOverlayRect(width > 0 && height > 0 ? { left, top, width, height } : measured);
+    };
+
+    syncOverlayRect();
+    window.addEventListener("resize", syncOverlayRect);
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(syncOverlayRect) : null;
+    ro?.observe(canvasEl);
+    ro?.observe(containerEl);
+    return () => {
+      window.removeEventListener("resize", syncOverlayRect);
+      ro?.disconnect();
+    };
+  }, [safeZonePlatform, aspectRatio, frameSize.width, frameSize.height]);
+
+  const safeZoneProfile = useMemo(
+    () => getSafeZoneProfile(safeZonePlatform),
+    [safeZonePlatform]
+  );
+
+  const safeZoneAudit = useMemo(
+    () => auditTimelineSafeZones(timeline, safeZonePlatform, aspectRatio),
+    [timeline, safeZonePlatform, aspectRatio]
+  );
 
   // Preload curated Google Fonts before measuring word wrapping so preview matches exported metrics
   useEffect(() => {
@@ -260,29 +328,58 @@ export function TimelinePreview({
     [timeline.tracks]
   );
 
+  const refTextClip = activeByKind.text[0] ?? allTextClips[0];
+  const refTextTpl = refTextClip?.templateId ? templateMap.get(refTextClip.templateId) : undefined;
+  const refTextPreset = useMemo(
+    () =>
+      resolveTypographyPreset(
+        String(refTextClip?.params.presetId ?? refTextClip?.params.typographyStyle ?? refTextTpl?.name ?? ""),
+        String(refTextClip?.params.fontFamilyGuess ?? refTextTpl?.params.fontFamilyGuess ?? "")
+      ),
+    [refTextClip?.params.presetId, refTextClip?.params.typographyStyle, refTextClip?.params.fontFamilyGuess, refTextTpl?.name, refTextTpl?.params.fontFamilyGuess]
+  );
+
+  const kineticDesign = useMemo(
+    () =>
+      resolveKineticDesignFromClips({
+        activeTextClip: refTextClip,
+        activeFxClip: activeFilter,
+        presetId: refTextPreset.id,
+        ambientColors,
+      }),
+    [refTextClip, activeFilter, refTextPreset.id, ambientColors]
+  );
+
   const kineticPolarityColors = useMemo(() => {
-    const refClip = activeByKind.text[0] ?? allTextClips[0];
-    const refTpl = refClip?.templateId ? templateMap.get(refClip.templateId) : undefined;
-    const refPreset = resolveTypographyPreset(
-      String(refClip?.params.presetId ?? refClip?.params.typographyStyle ?? refTpl?.name ?? ""),
-      String(refClip?.params.fontFamilyGuess ?? refTpl?.params.fontFamilyGuess ?? "")
-    );
     const dropFlash = isPureKinetic
       ? computeDropFlashPolarity(allTextClips, playheadMs)
       : { flashStrength: 0, inverted: false };
     return resolvePureKineticPolarityColors({
       baseFillHex:
-        typeof refClip?.params.colorHex === "string" && refClip.params.colorHex.trim()
-          ? refClip.params.colorHex
-          : refPreset.fillHex,
+        typeof refTextClip?.params.colorHex === "string" && refTextClip.params.colorHex.trim()
+          ? refTextClip.params.colorHex
+          : refTextPreset.fillHex,
       baseAccentHex:
-        typeof refClip?.params.accentColorHex === "string" && refClip.params.accentColorHex.trim()
-          ? refClip.params.accentColorHex
-          : refPreset.accentHex,
+        typeof refTextClip?.params.accentColorHex === "string" && refTextClip.params.accentColorHex.trim()
+          ? refTextClip.params.accentColorHex
+          : refTextPreset.accentHex,
       ambientColors,
       flashStrength: dropFlash.flashStrength,
+      groundHex: kineticDesign.groundHex,
+      secondaryWashHex: kineticDesign.secondaryWashHex,
     });
-  }, [activeByKind.text, allTextClips, templateMap, isPureKinetic, playheadMs, ambientColors]);
+  }, [
+    refTextClip?.params.colorHex,
+    refTextClip?.params.accentColorHex,
+    refTextPreset.fillHex,
+    refTextPreset.accentHex,
+    allTextClips,
+    isPureKinetic,
+    playheadMs,
+    ambientColors,
+    kineticDesign.groundHex,
+    kineticDesign.secondaryWashHex,
+  ]);
 
   const activeLayoutClip = isPureKinetic ? undefined : activeByKind.video[0];
   const activeStockMedia = useMemo(
@@ -382,6 +479,7 @@ export function TimelinePreview({
         colors: kineticPolarityColors,
         beatPulse,
         beatRingProgress,
+        bgStyle: kineticDesign.bgStyle,
       });
       return;
     }
@@ -397,7 +495,7 @@ export function TimelinePreview({
       grainTile: null, // grain rendered in Layer 2 atmosphere canvas at 1.9x parallax
       grainIntensity: 0,
     });
-  }, [isPureKinetic, playheadMs, effectivePalette, kineticPolarityColors, beatPulse, beatRingProgress]);
+  }, [isPureKinetic, playheadMs, effectivePalette, kineticPolarityColors, beatPulse, beatRingProgress, kineticDesign.bgStyle]);
 
   const activeMotion = activeByKind.motion[0];
   const motionTransform = useMemo(() => {
@@ -496,6 +594,9 @@ export function TimelinePreview({
         parallaxX: parallax.atmosphere.xPx * scaleX,
         parallaxY: parallax.atmosphere.yPx * scaleY,
         indexStamp: activeInfo ? formatKineticIndexStamp(activeInfo.index, activeInfo.total) : null,
+        showGrid: kineticDesign.showGrid,
+        showCornerMarks: kineticDesign.showCornerMarks,
+        isEndTag: activeInfo?.isEndTag ?? false,
       });
       return;
     }
@@ -525,6 +626,8 @@ export function TimelinePreview({
     parallax.atmosphere.yPx,
     frameSize.width,
     frameSize.height,
+    kineticDesign.showGrid,
+    kineticDesign.showCornerMarks,
   ]);
 
   const combinedBgTransform = useMemo(() => {
@@ -775,9 +878,11 @@ export function TimelinePreview({
               (isPureKinetic
                 ? comp === "left-rule"
                   ? 0.73
-                  : isLeftComp
-                    ? 0.75
-                    : 0.78
+                  : comp === "split-wipe"
+                    ? 0.72
+                    : isLeftComp
+                      ? 0.75
+                      : 0.78
                 : EDITORIAL_MAX_WIDTH_RATIO);
 
             const mCtx = measureCtxRef.current;
@@ -800,7 +905,14 @@ export function TimelinePreview({
               },
             });
 
-            const kinetic = computeKineticTextMotion(playheadMs, clip.startMs, clip.endMs, beatMarkers);
+            const kinetic = computeKineticTextMotion(
+              playheadMs,
+              clip.startMs,
+              clip.endMs,
+              beatMarkers,
+              kineticDesign.motionCurve,
+              kineticDesign.transition
+            );
             const motionScale = frameSize.height / 1280;
             const previewTrackingSpreadPx = kinetic.trackingSpreadPx * (frameSize.width / 720);
             const exitShiftY =
@@ -880,8 +992,8 @@ export function TimelinePreview({
                   ? {
                       position: "relative" as const,
                       width: "100%",
-                      paddingLeft: "11%",
-                      paddingRight: "11%",
+                      paddingLeft: "14%",
+                      paddingRight: "14%",
                       textAlign: "center" as const,
                     }
                   : isLeftComp
@@ -1020,7 +1132,9 @@ export function TimelinePreview({
 
                     const maxLineSpan = isLeftComp
                       ? frameSize.width * (comp === "left-rule" ? 0.795 : 0.83)
-                      : frameSize.width * 0.88;
+                      : comp === "split-wipe"
+                        ? frameSize.width * 0.8
+                        : frameSize.width * 0.88;
                     const fitScale =
                       laidOutLine.totalWidthPx > maxLineSpan && laidOutLine.totalWidthPx > 0
                         ? maxLineSpan / laidOutLine.totalWidthPx
@@ -1043,7 +1157,9 @@ export function TimelinePreview({
                             kinetic.elapsedMs,
                             wordCounter,
                             totalWords,
-                            kinetic.durationMs
+                            kinetic.durationMs,
+                            kineticDesign.motionCurve,
+                            kineticDesign.transition
                           );
                           wordCounter++;
                           const isLast = wIdx === words.length - 1;
@@ -1119,7 +1235,20 @@ export function TimelinePreview({
             return (
               <div key={clip.id} style={wrapperPosStyle}>
                 {/* Pure Kinetic Composition Underlays */}
-                {isPureKinetic && comp === "ghost-depth" && ghostWord && (
+                {isPureKinetic && kineticInfo?.isEndTag && (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none mx-auto mb-2"
+                    style={{
+                      width: `${Math.round(frameSize.width * 0.16 * compAnimFactor)}px`,
+                      height: `${Math.max(1.5, Math.round(frameSize.height * 0.002))}px`,
+                      backgroundColor: accentHex,
+                      opacity: kinetic.opacity * 0.65,
+                    }}
+                  />
+                )}
+
+                {isPureKinetic && !kineticInfo?.isEndTag && comp === "ghost-depth" && ghostWord && (
                   <div
                     aria-hidden="true"
                     className="pointer-events-none absolute left-1/2 top-1/2 whitespace-nowrap select-none"
@@ -1129,32 +1258,32 @@ export function TimelinePreview({
                       fontStyle: preset.italic ? "italic" : "normal",
                       fontSize: `${Math.round(Math.min(frameSize.height * 0.23, fitted.fontSizePx * 2.85))}px`,
                       color,
-                      opacity: kinetic.opacity * 0.085,
-                      transform: `translate(calc(-50% - ${(parallax.text.xPx * 1.4 + previewSwayX * 2.4).toFixed(1)}px), calc(-50% - ${(parallax.text.yPx * 0.9).toFixed(1)}px))`,
+                      opacity: kinetic.opacity * 0.048,
+                      transform: `translate(calc(-50% - ${(parallax.text.xPx * 1.4 + previewSwayX * 2.4).toFixed(1)}px), calc(-50% - ${(parallax.text.yPx * 0.9 + fitted.fontSizePx * 0.42).toFixed(1)}px))`,
                     }}
                   >
                     {ghostWord}
                   </div>
                 )}
 
-                {isPureKinetic && comp === "split-wipe" && (
+                {isPureKinetic && !kineticInfo?.isEndTag && comp === "split-wipe" && (
                   <div
                     aria-hidden="true"
-                    className="pointer-events-none absolute inset-y-[-8px] left-[6%]"
+                    className="pointer-events-none absolute inset-y-[-10px] left-[3.5%]"
                     style={{
-                      width: `${(88 * compAnimFactor).toFixed(1)}%`,
+                      width: `${(93 * compAnimFactor).toFixed(1)}%`,
                       backgroundColor: hexToRgba(
                         accentHex,
-                        (kineticPolarityColors.inverted ? 0.14 : 0.18) * kinetic.opacity
+                        (kineticPolarityColors.inverted ? 0.14 : 0.16) * kinetic.opacity
                       ),
-                      borderTop: `1px solid ${hexToRgba(accentHex, 0.58 * kinetic.opacity)}`,
-                      borderBottom: `1px solid ${hexToRgba(accentHex, 0.58 * kinetic.opacity)}`,
+                      borderTop: `1px solid ${hexToRgba(accentHex, 0.55 * kinetic.opacity)}`,
+                      borderBottom: `1px solid ${hexToRgba(accentHex, 0.55 * kinetic.opacity)}`,
                       transform: `translate(${previewSwayX.toFixed(1)}px, ${previewSwayY.toFixed(1)}px)`,
                     }}
                   />
                 )}
 
-                {isPureKinetic && comp === "left-rule" && (
+                {isPureKinetic && !kineticInfo?.isEndTag && comp === "left-rule" && (
                   <>
                     <div
                       aria-hidden="true"
@@ -1243,6 +1372,150 @@ export function TimelinePreview({
             }}
           />
         </div>
+
+        {/* Canvas-locked 9:16 Safe Zone overlay (DOM only, pointer-events-none, excluded from export) */}
+        {safeZoneProfile && canvasOverlayRect && aspectRatio === "9:16" && (
+          <div
+            data-testid="safe-zone-overlay"
+            aria-hidden="true"
+            className="pointer-events-none absolute z-20"
+            style={{
+              left: `${canvasOverlayRect.left}px`,
+              top: `${canvasOverlayRect.top}px`,
+              width: `${canvasOverlayRect.width}px`,
+              height: `${canvasOverlayRect.height}px`,
+            }}
+          >
+            {/* Top danger band */}
+            <div
+              className="absolute inset-x-0 top-0 flex items-end justify-center border-b border-dashed border-[#E5A93C]/65 bg-[#0B0D10]/45 pb-0.5"
+              style={{ height: `${(safeZoneProfile.insets.top * 100).toFixed(2)}%` }}
+            >
+              <span className="font-mono text-[7px] uppercase tracking-wider text-[#E5A93C]/90">
+                {safeZoneProfile.labels.top}
+              </span>
+            </div>
+
+            {/* Bottom danger band */}
+            <div
+              className="absolute inset-x-0 bottom-0 flex items-start justify-center border-t border-dashed border-[#E5A93C]/65 bg-[#0B0D10]/50 pt-1"
+              style={{ height: `${(safeZoneProfile.insets.bottom * 100).toFixed(2)}%` }}
+            >
+              <span className="font-mono text-[7px] uppercase tracking-wider text-[#E5A93C]/90">
+                {safeZoneProfile.labels.bottom}
+              </span>
+            </div>
+
+            {/* Right action rail band (between top and bottom bands) */}
+            <div
+              className="absolute right-0 flex items-center justify-center border-l border-dashed border-[#E5A93C]/65 bg-[#0B0D10]/45"
+              style={{
+                top: `${(safeZoneProfile.insets.top * 100).toFixed(2)}%`,
+                bottom: `${(safeZoneProfile.insets.bottom * 100).toFixed(2)}%`,
+                width: `${(safeZoneProfile.insets.right * 100).toFixed(2)}%`,
+              }}
+            >
+              <span
+                className="font-mono text-[7px] uppercase tracking-wider text-[#E5A93C]/90 whitespace-nowrap"
+                style={{ writingMode: "vertical-rl", transform: "rotate(180deg)" }}
+              >
+                {safeZoneProfile.labels.right}
+              </span>
+            </div>
+
+            {/* Left hairline margin */}
+            <div
+              className="absolute left-0 border-r border-dashed border-[#E5A93C]/45 bg-[#0B0D10]/25"
+              style={{
+                top: `${(safeZoneProfile.insets.top * 100).toFixed(2)}%`,
+                bottom: `${(safeZoneProfile.insets.bottom * 100).toFixed(2)}%`,
+                width: `${(safeZoneProfile.insets.left * 100).toFixed(2)}%`,
+              }}
+            />
+
+            {/* Inner safe-rect corner border */}
+            <div
+              className="absolute border border-[#34D399]/60"
+              style={{
+                top: `${(safeZoneProfile.insets.top * 100).toFixed(2)}%`,
+                right: `${(safeZoneProfile.insets.right * 100).toFixed(2)}%`,
+                bottom: `${(safeZoneProfile.insets.bottom * 100).toFixed(2)}%`,
+                left: `${(safeZoneProfile.insets.left * 100).toFixed(2)}%`,
+              }}
+            />
+          </div>
+        )}
+      </div>
+
+      {/* Compact 9:16 Safe Zone selector (preview-only guide, excluded from exports) */}
+      <div className="flex w-full flex-col items-center gap-2">
+        <div
+          role="radiogroup"
+          aria-label="9:16 Safe Zone Guide"
+          className="inline-flex items-center gap-0.5 rounded-md border border-[#242B35] bg-[#12161B] p-0.5"
+        >
+          <span className="inline-flex items-center gap-1 px-2 text-[10px] font-mono uppercase tracking-wider text-[#7A8494]">
+            <Scan className="h-3 w-3 text-[#9AA4B2]" aria-hidden="true" />
+            Safe Zone
+          </span>
+          {SAFE_ZONE_OPTIONS.map((opt) => {
+            const active = safeZonePlatform === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                onClick={() => setSafeZonePlatform(opt.id)}
+                className={`rounded px-2 py-1 text-[10px] font-medium transition-colors ${
+                  active
+                    ? "bg-[#E5A93C] text-[#0B0D10]"
+                    : "text-[#9AA4B2] hover:bg-[#1A2029] hover:text-[#EEF1F5]"
+                }`}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Concise Safe Zone margin audit status */}
+        {safeZonePlatform !== "off" && (
+          <div
+            data-testid="safe-zone-audit-status"
+            className="flex max-w-full flex-wrap items-center justify-center gap-1.5 text-[10px]"
+          >
+            {!safeZoneAudit.applicable ? (
+              <span className="text-[#8B95A5]">{safeZoneAudit.reason}</span>
+            ) : safeZoneAudit.violations.length === 0 ? (
+              <span className="inline-flex items-center gap-1 text-[#34D399]">
+                <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
+                All text inside 9:16 safe zone
+              </span>
+            ) : (
+              <>
+                <span className="inline-flex items-center gap-1 font-medium text-[#FBBF24]">
+                  <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+                  {safeZoneAudit.violations.length}{" "}
+                  {safeZoneAudit.violations.length === 1 ? "clip" : "clips"} near UI edge:
+                </span>
+                {safeZoneAudit.violations.map((v) => (
+                  <button
+                    key={v.clipId}
+                    type="button"
+                    onClick={() => onJumpToClip?.(v.clipId, v.startMs)}
+                    title={`Jump to "${v.label}" in Inspector`}
+                    className="inline-flex items-center gap-1 rounded border border-[#5C3D18] bg-[#1D1610] px-1.5 py-0.5 font-mono text-[10px] text-[#FCD34D] hover:border-[#E5A93C] hover:text-[#FEF3C7]"
+                  >
+                    <span className="max-w-[120px] truncate">{v.label}</span>
+                    <span className="text-[#E5A93C]/80">· {v.edges.join("/")}</span>
+                    <span className="text-[#FCA5A5]">+{v.maxOverflowPct.toFixed(1)}%</span>
+                  </button>
+                ))}
+              </>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Optional local background photo / video control (hidden in Pure Kinetic mode) */}

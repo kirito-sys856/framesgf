@@ -35,6 +35,7 @@ export interface KineticClipMeta {
   total: number;
   isDropFlash: boolean;
   accentWordIndex: number;
+  isEndTag?: boolean;
 }
 
 export interface TimelineClip {

@@ -1,5 +1,5 @@
 import type { MoodVector } from "../schemas/common.ts";
-import type { PairedBundle, TemplateItem } from "../schemas/template.ts";
+import type { BundleDesignSystem, PairedBundle, TemplateItem } from "../schemas/template.ts";
 import { scoreTemplateBundle } from "./compatibilityScorer.ts";
 import { deriveMoodTags } from "./mood.ts";
 import { TYPOGRAPHY_PRESETS, type TypographyPresetId } from "./typographyPresets.ts";
@@ -29,6 +29,7 @@ interface StarterPackSpec {
     temperature: number;
   };
   basePaletteHex: string[];
+  designSystem: BundleDesignSystem;
 }
 
 const STARTER_PACK_SPECS: StarterPackSpec[] = [
@@ -53,6 +54,20 @@ const STARTER_PACK_SPECS: StarterPackSpec[] = [
       TYPOGRAPHY_PRESETS["editorial-noir"].fillHex,
       "#1A1E26",
     ],
+    designSystem: {
+      palette: {
+        ground: "#0B0D10",
+        secondaryWash: "#1D2432",
+        ink: TYPOGRAPHY_PRESETS["editorial-noir"].fillHex,
+        accent: TYPOGRAPHY_PRESETS["editorial-noir"].accentHex,
+      },
+      bgStyle: "organic-wash",
+      showGrid: false,
+      showCornerMarks: false,
+      transition: "soft-dissolve",
+      accentRule: "contrast-word",
+      motionCurve: "editorial-ease",
+    },
   },
   {
     slug: "kinetic_orange_punch",
@@ -75,6 +90,20 @@ const STARTER_PACK_SPECS: StarterPackSpec[] = [
       TYPOGRAPHY_PRESETS["orange-kinetic"].fillHex,
       "#24160A",
     ],
+    designSystem: {
+      palette: {
+        ground: "#0D0B0A",
+        secondaryWash: "#3B1D0A",
+        ink: TYPOGRAPHY_PRESETS["orange-kinetic"].fillHex,
+        accent: TYPOGRAPHY_PRESETS["orange-kinetic"].accentHex,
+      },
+      bgStyle: "brutalist-sweep",
+      showGrid: false,
+      showCornerMarks: false,
+      transition: "hard-cut-flash",
+      accentRule: "verbs-only",
+      motionCurve: "snappy-spring",
+    },
   },
   {
     slug: "clean_music_player_split",
@@ -97,6 +126,20 @@ const STARTER_PACK_SPECS: StarterPackSpec[] = [
       TYPOGRAPHY_PRESETS["airy-spotify"].fillHex,
       "#1E293B",
     ],
+    designSystem: {
+      palette: {
+        ground: "#0F172A",
+        secondaryWash: "#1E293B",
+        ink: TYPOGRAPHY_PRESETS["airy-spotify"].fillHex,
+        accent: TYPOGRAPHY_PRESETS["airy-spotify"].accentHex,
+      },
+      bgStyle: "editorial-grain",
+      showGrid: false,
+      showCornerMarks: false,
+      transition: "mask-slide",
+      accentRule: "keyword",
+      motionCurve: "editorial-ease",
+    },
   },
   {
     slug: "dark_ui_editorial",
@@ -119,6 +162,20 @@ const STARTER_PACK_SPECS: StarterPackSpec[] = [
       TYPOGRAPHY_PRESETS["dark-ui-code"].accentHex,
       TYPOGRAPHY_PRESETS["dark-ui-code"].secondaryAccentHex ?? "#F8FAFC",
     ],
+    designSystem: {
+      palette: {
+        ground: "#090C12",
+        secondaryWash: "#172033",
+        ink: TYPOGRAPHY_PRESETS["dark-ui-code"].fillHex,
+        accent: TYPOGRAPHY_PRESETS["dark-ui-code"].accentHex,
+      },
+      bgStyle: "terminal-matrix",
+      showGrid: true,
+      showCornerMarks: true,
+      transition: "typewriter-snap",
+      accentRule: "keyword",
+      motionCurve: "linear-type",
+    },
   },
   {
     slug: "retro_crt_loop",
@@ -141,6 +198,20 @@ const STARTER_PACK_SPECS: StarterPackSpec[] = [
       TYPOGRAPHY_PRESETS["win95-bitmap"].fillHex,
       "#232533",
     ],
+    designSystem: {
+      palette: {
+        ground: "#101218",
+        secondaryWash: "#232533",
+        ink: TYPOGRAPHY_PRESETS["win95-bitmap"].fillHex,
+        accent: TYPOGRAPHY_PRESETS["win95-bitmap"].accentHex,
+      },
+      bgStyle: "terminal-matrix",
+      showGrid: true,
+      showCornerMarks: true,
+      transition: "typewriter-snap",
+      accentRule: "keyword",
+      motionCurve: "linear-type",
+    },
   },
   {
     slug: "raw_paper_comic_cuts",
@@ -163,6 +234,20 @@ const STARTER_PACK_SPECS: StarterPackSpec[] = [
       TYPOGRAPHY_PRESETS["flipnote-comic"].fillHex,
       "#2B2226",
     ],
+    designSystem: {
+      palette: {
+        ground: "#141115",
+        secondaryWash: "#2E1C21",
+        ink: TYPOGRAPHY_PRESETS["flipnote-comic"].fillHex,
+        accent: TYPOGRAPHY_PRESETS["flipnote-comic"].accentHex,
+      },
+      bgStyle: "brutalist-sweep",
+      showGrid: false,
+      showCornerMarks: false,
+      transition: "hard-cut-flash",
+      accentRule: "verbs-only",
+      motionCurve: "snappy-spring",
+    },
   },
 ];
 
@@ -413,6 +498,7 @@ function buildStarterPack(spec: StarterPackSpec): {
       sfxIds: [sfxTpl.id],
       atmosphereId: atmosphereTpl.id,
     },
+    designSystem: spec.designSystem,
     compatibilityScore: scored.compatibilityScore,
     scoreBreakdown: scored.scoreBreakdown,
     lockedFields: [],
@@ -447,4 +533,49 @@ export function mergeBundlesWithBuiltins(userBundles: PairedBundle[]): PairedBun
 export function mergeTemplatesWithBuiltins(userTemplates: TemplateItem[]): TemplateItem[] {
   const seen = new Set(userTemplates.map((t) => t.id));
   return [...userTemplates, ...BUILTIN_TEMPLATES.filter((t) => !seen.has(t.id))];
+}
+
+export const DEFAULT_BUNDLE_DESIGN_SYSTEM: BundleDesignSystem = {
+  palette: {
+    ground: "#0B0D10",
+    secondaryWash: "#1D2432",
+    ink: "#F8FAFC",
+    accent: "#E5A93C",
+  },
+  bgStyle: "organic-wash",
+  showGrid: false,
+  showCornerMarks: false,
+  transition: "soft-dissolve",
+  accentRule: "contrast-word",
+  motionCurve: "editorial-ease",
+};
+
+/**
+ * Safely resolves a complete BundleDesignSystem for any PairedBundle (built-in or user-created),
+ * guaranteeing non-tech bundles default to showGrid: false & showCornerMarks: false.
+ */
+export function resolveBundleDesignSystem(
+  bundle?: PairedBundle | null,
+  fallbackPresetId?: TypographyPresetId
+): BundleDesignSystem {
+  if (bundle?.designSystem) {
+    return bundle.designSystem;
+  }
+  const preset = fallbackPresetId ? TYPOGRAPHY_PRESETS[fallbackPresetId] : undefined;
+  const isTechPreset =
+    fallbackPresetId === "dark-ui-code" || fallbackPresetId === "win95-bitmap";
+  return {
+    palette: {
+      ground: DEFAULT_BUNDLE_DESIGN_SYSTEM.palette.ground,
+      secondaryWash: DEFAULT_BUNDLE_DESIGN_SYSTEM.palette.secondaryWash,
+      ink: preset?.fillHex ?? DEFAULT_BUNDLE_DESIGN_SYSTEM.palette.ink,
+      accent: preset?.accentHex ?? DEFAULT_BUNDLE_DESIGN_SYSTEM.palette.accent,
+    },
+    bgStyle: isTechPreset ? "terminal-matrix" : "organic-wash",
+    showGrid: isTechPreset,
+    showCornerMarks: isTechPreset,
+    transition: isTechPreset ? "typewriter-snap" : "soft-dissolve",
+    accentRule: isTechPreset ? "keyword" : "contrast-word",
+    motionCurve: isTechPreset ? "linear-type" : "editorial-ease",
+  };
 }

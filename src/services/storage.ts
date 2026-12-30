@@ -3,6 +3,8 @@ import type { TimelineState } from "../schemas/timeline.ts";
 import type { VideoAnalysis } from "../schemas/videoAnalysis.ts";
 import type { EditingSkillCard, SwipeEntry } from "../schemas/growth.ts";
 import type { SavedDirectorPlan } from "../schemas/director.ts";
+import type { VoiceProfile } from "../core/voiceHumanizer.ts";
+import { sanitizeVoiceProfile } from "../core/voiceHumanizer.ts";
 import { sanitizeTimelineState } from "../schemas/validators.ts";
 import { createDefaultTimelineState } from "../core/patchEngine.ts";
 
@@ -11,6 +13,7 @@ const TIMELINE_KEY = "framevault.timeline.v2";
 const SKILLS_KEY = "framevault.skills.v1";
 const SWIPE_KEY = "framevault.swipe.v1";
 const PLANS_KEY = "framevault.plans.v1";
+const VOICE_KEY = "framevault.voice.v1";
 // Warn proactively around ~3.5MB (typical browser localStorage cap is ~5MB UTF-16/UTF-8)
 export const STORAGE_WARN_BYTES = 3_500_000;
 
@@ -246,6 +249,41 @@ export function saveDirectorPlans(plans: SavedDirectorPlan[]): StorageWriteResul
         : err instanceof Error
           ? err.message
           : "Failed to save Director Plans to local browser storage.",
+    };
+  }
+}
+
+export function loadVoiceProfile(): VoiceProfile {
+  try {
+    const raw = window.localStorage.getItem(VOICE_KEY);
+    if (!raw) return sanitizeVoiceProfile(null);
+    return sanitizeVoiceProfile(JSON.parse(raw));
+  } catch {
+    return sanitizeVoiceProfile(null);
+  }
+}
+
+export function saveVoiceProfile(profile: VoiceProfile): StorageWriteResult {
+  let serialized = "";
+  try {
+    serialized = JSON.stringify(sanitizeVoiceProfile(profile));
+    window.localStorage.setItem(VOICE_KEY, serialized);
+    return {
+      ok: true,
+      quotaExceeded: false,
+      approxBytes: estimateStorageBytes(serialized),
+    };
+  } catch (err: unknown) {
+    const quota = isQuotaError(err);
+    return {
+      ok: false,
+      quotaExceeded: quota,
+      approxBytes: estimateStorageBytes(serialized),
+      error: quota
+        ? "Browser storage is full (QuotaExceededError) while saving Voice Profile."
+        : err instanceof Error
+          ? err.message
+          : "Failed to save Voice Profile to local browser storage.",
     };
   }
 }

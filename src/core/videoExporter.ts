@@ -1,4 +1,9 @@
-import type { TemplateItem } from "../schemas/template.ts";
+import type {
+  BundleBgStyle,
+  BundleMotionCurve,
+  BundleTransitionStyle,
+  TemplateItem,
+} from "../schemas/template.ts";
 import type {
   KineticComposition,
   SessionRawMediaItem,
@@ -9,6 +14,7 @@ import type {
 import { buildProxiedMediaUrl, clipToStockMediaAsset } from "../schemas/media.ts";
 import {
   TYPOGRAPHY_PRESETS,
+  type TypographyPresetId,
   buildPresetFontStack,
   loadFontReady,
   resolveTypographyPreset,
@@ -326,7 +332,8 @@ export function computeEditorialFontWeight(rawWeight?: number, role?: string): 5
 }
 
 /**
- * Space-only word wrapper. Never splits inside a word.
+ * Space-only word wrapper. Never splits inside a word, and rebalances 2-line wraps
+ * when the second line would be a single short orphan word (<= 4 chars).
  */
 export function wrapTextLines(
   text: string,
@@ -365,6 +372,37 @@ export function wrapTextLines(
       lines.push(current);
     }
     if (lines.length >= maxLines) break;
+  }
+
+  // Rebalance single-paragraph 2-line wraps that leave a 1-word orphan (<= 4 chars)
+  if (lines.length === 2 && !text.includes("\n")) {
+    const line2Words = lines[1].trim().split(/\s+/).filter(Boolean);
+    if (line2Words.length === 1 && lines[1].trim().length <= 4) {
+      const allWords = text.trim().split(/\s+/).filter(Boolean);
+      if (allWords.length >= 3) {
+        let bestSplit: [string, string] | null = null;
+        let bestScore = Infinity;
+        for (let k = 1; k < allWords.length; k++) {
+          const leftWords = allWords.slice(0, k);
+          const rightWords = allWords.slice(k);
+          if (allWords.length >= 4 && rightWords.length < 2) continue;
+          const left = leftWords.join(" ");
+          const right = rightWords.join(" ");
+          const wLeft = measureWidth(left);
+          const wRight = measureWidth(right);
+          if (wLeft > limitWidth || wRight > limitWidth) continue;
+          const leftOrphanPenalty = leftWords.length === 1 && left.length <= 2 ? limitWidth * 0.25 : 0;
+          const score = Math.abs(wLeft - wRight) + leftOrphanPenalty;
+          if (score < bestScore) {
+            bestScore = score;
+            bestSplit = [left, right];
+          }
+        }
+        if (bestSplit) {
+          return bestSplit;
+        }
+      }
+    }
   }
 
   return lines.length > 0 ? lines : [""];
@@ -615,47 +653,82 @@ export interface KineticTextMotionState {
 }
 
 /**
- * Unmistakable kinetic typography motion for every active text clip:
- * - Entry (0-650ms): slide-up (+26px -> 0), ease-out opacity (0 -> 1), scale settle (1.12 -> 1.0), blur->sharp
- * - Hold: continuous floating sway (sin), tracking expansion (0 -> +3.5px), crisp beat pop (1.0 -> 1.055 / 180ms)
- * - Exit (last 380ms): smooth upward drift (0 -> -18px) + ease-in opacity fade (1 -> 0)
+ * Unmistakable kinetic typography motion for every active text clip,
+ * parameterized cleanly by the active bundle's motionCurve & transition style.
  */
 export function computeKineticTextMotion(
   playheadMs: number,
   startMs: number,
   endMs: number,
-  beatMarkersMs: number[] = []
+  beatMarkersMs: number[] = [],
+  motionCurve: BundleMotionCurve = "editorial-ease",
+  transition: BundleTransitionStyle = "soft-dissolve"
 ): KineticTextMotionState {
   const durationMs = Math.max(200, endMs - startMs);
   const elapsedMs = Math.max(0, Math.min(durationMs, playheadMs - startMs));
   const remainingMs = Math.max(0, endMs - playheadMs);
 
-  const entryWindow = Math.min(KINETIC_ENTRY_MS, durationMs * 0.45);
+  const baseEntry =
+    transition === "hard-cut-flash"
+      ? 140
+      : transition === "typewriter-snap"
+        ? 220
+        : transition === "mask-slide"
+          ? 380
+          : KINETIC_ENTRY_MS;
+  const entryWindow = Math.min(baseEntry, durationMs * 0.45);
   const exitWindow = Math.min(KINETIC_EXIT_MS, durationMs * 0.35);
 
-  // Entry curve (ease-out cubic)
   const enterP = entryWindow > 0 ? Math.max(0, Math.min(1, elapsedMs / entryWindow)) : 1;
-  const enterEaseOut = 1 - Math.pow(1 - enterP, 3);
+  let enterEase = 1 - Math.pow(1 - enterP, 3);
+  let springOvershoot = 0;
+
+  if (motionCurve === "snappy-spring") {
+    const t = enterP;
+    const damped = 1 - Math.exp(-7 * t) * Math.cos(t * Math.PI * 2.2);
+    enterEase = Math.max(0, Math.min(1.06, damped));
+    springOvershoot = (1 - Math.min(1, t)) * Math.sin(t * Math.PI * 2) * 0.04;
+  } else if (motionCurve === "linear-type") {
+    enterEase = Math.min(1, enterP * 1.35);
+  }
 
   // Exit curve (ease-in quadratic fade + drift)
   const exitActive = exitWindow > 0 && remainingMs < exitWindow;
-  const exitProgress = exitActive ? 1 - Math.max(0, remainingMs / exitWindow) : 0; // 0 -> 1 during exit
+  const exitProgress = exitActive ? 1 - Math.max(0, remainingMs / exitWindow) : 0;
   const exitFade = 1 - exitProgress * exitProgress;
 
-  const opacity = Math.max(0, Math.min(1, enterEaseOut * exitFade));
-  const entryTranslateY = (1 - enterEaseOut) * 26;
-  const exitTranslateY = -exitProgress * 18;
-  const entryScale = 1.12 - enterEaseOut * 0.12;
-  const blurPx = (1 - enterEaseOut) * 3.5;
+  const opacity = Math.max(0, Math.min(1, Math.min(1, enterEase) * exitFade));
+  const entryDistance =
+    transition === "hard-cut-flash" ? 12 : motionCurve === "linear-type" ? 10 : 26;
+  const entryTranslateY = (1 - enterEase) * entryDistance;
+  const exitTranslateY = -exitProgress * (motionCurve === "linear-type" ? 8 : 18);
+  const entryScale =
+    transition === "hard-cut-flash"
+      ? 1.14 - Math.min(1, enterEase) * 0.14 + springOvershoot
+      : motionCurve === "linear-type"
+        ? 1.0
+        : 1.12 - Math.min(1, enterEase) * 0.12 + springOvershoot;
+  const blurPx =
+    motionCurve === "linear-type" || transition === "hard-cut-flash"
+      ? 0
+      : (1 - Math.min(1, enterEase)) * 2.8;
 
-  // Continuous living hold motion so text never looks frozen for 7-8s
+  // Continuous living hold motion so text never looks frozen
   const holdNorm = Math.max(0, Math.min(1, elapsedMs / durationMs));
-  const swayYPx = Math.sin((elapsedMs / 820) * Math.PI * 0.5) * 5.5;
-  const swayXPx = Math.sin((elapsedMs / 1350) * Math.PI * 0.5) * 2.5;
-  const trackingSpreadPx = holdNorm * KINETIC_TRACKING_MAX_PX;
+  const swayAmp = motionCurve === "linear-type" ? 0 : motionCurve === "snappy-spring" ? 3.2 : 5.2;
+  const swayYPx = swayAmp > 0 ? Math.sin((elapsedMs / 820) * Math.PI * 0.5) * swayAmp : 0;
+  const swayXPx = swayAmp > 0 ? Math.sin((elapsedMs / 1350) * Math.PI * 0.5) * (swayAmp * 0.45) : 0;
+  const trackingSpreadPx =
+    motionCurve === "linear-type" ? 0 : holdNorm * KINETIC_TRACKING_MAX_PX;
 
   const beatPop = computeCrispBeatPop(playheadMs, beatMarkersMs);
-  const beatScale = 1 + beatPop * KINETIC_BEAT_POP_AMOUNT;
+  const beatBoost =
+    motionCurve === "snappy-spring"
+      ? KINETIC_BEAT_POP_AMOUNT * 1.25
+      : motionCurve === "linear-type"
+        ? KINETIC_BEAT_POP_AMOUNT * 0.45
+        : KINETIC_BEAT_POP_AMOUNT;
+  const beatScale = 1 + beatPop * beatBoost;
 
   return {
     opacity,
@@ -671,26 +744,42 @@ export function computeKineticTextMotion(
   };
 }
 
-/** Staggered per-word entrance state during the first 0-650ms of a text clip. */
+/** Staggered per-word entrance state during the entry window of a text clip. */
 export function computeWordEntryState(
   elapsedMs: number,
   wordIndex: number,
   totalWords: number,
-  clipDurationMs: number
+  clipDurationMs: number,
+  motionCurve: BundleMotionCurve = "editorial-ease",
+  transition: BundleTransitionStyle = "soft-dissolve"
 ): { opacity: number; translateYPx: number; scale: number; blurPx: number } {
   const safeTotal = Math.max(1, totalWords);
-  const entryWindow = Math.min(KINETIC_ENTRY_MS, Math.max(240, clipDurationMs * 0.45));
-  const perWordDur = Math.min(340, Math.max(180, entryWindow * 0.58));
+  const maxEntry =
+    transition === "hard-cut-flash"
+      ? 180
+      : transition === "typewriter-snap"
+        ? 260
+        : transition === "mask-slide"
+          ? 420
+          : KINETIC_ENTRY_MS;
+  const entryWindow = Math.min(maxEntry, Math.max(180, clipDurationMs * 0.45));
+  const perWordDur = Math.min(320, Math.max(130, entryWindow * 0.58));
   const maxStaggerSpan = Math.max(0, entryWindow - perWordDur);
   const staggerMs = safeTotal > 1 ? maxStaggerSpan / (safeTotal - 1) : 0;
   const start = wordIndex * staggerMs;
   const p = Math.max(0, Math.min(1, (elapsedMs - start) / perWordDur));
-  const easeOut = p === 0 ? 0 : 1 - Math.pow(1 - p, 3);
+  let easeOut = p === 0 ? 0 : 1 - Math.pow(1 - p, 3);
+  if (motionCurve === "snappy-spring" && p > 0) {
+    easeOut = Math.max(0, Math.min(1.05, 1 - Math.exp(-7 * p) * Math.cos(p * Math.PI * 2)));
+  } else if (motionCurve === "linear-type") {
+    easeOut = p;
+  }
+  const travel = motionCurve === "linear-type" ? 10 : transition === "hard-cut-flash" ? 14 : 24;
   return {
-    opacity: easeOut,
-    translateYPx: (1 - easeOut) * 26,
-    scale: 1.12 - easeOut * 0.12,
-    blurPx: (1 - easeOut) * 3,
+    opacity: Math.max(0, Math.min(1, easeOut)),
+    translateYPx: (1 - easeOut) * travel,
+    scale: motionCurve === "linear-type" ? 1 : 1.1 - Math.min(1, easeOut) * 0.1,
+    blurPx: motionCurve === "linear-type" ? 0 : (1 - Math.min(1, easeOut)) * 2.5,
   };
 }
 
@@ -843,6 +932,169 @@ export function lerpHexColor(hexA: string, hexB: string, t: number): string {
   return `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${bl.toString(16).padStart(2, "0")}`;
 }
 
+export interface ResolvedKineticDesign {
+  bgStyle: BundleBgStyle;
+  showGrid: boolean;
+  showCornerMarks: boolean;
+  transition: BundleTransitionStyle;
+  motionCurve: BundleMotionCurve;
+  groundHex: string;
+  secondaryWashHex: string;
+}
+
+/**
+ * Resolves the active bundle's design system coordinates directly from timeline clips,
+ * defaulting non-tech presets safely to showGrid: false & showCornerMarks: false.
+ */
+export function resolveKineticDesignFromClips(params: {
+  activeTextClip?: TimelineClip;
+  activeFxClip?: TimelineClip;
+  presetId?: TypographyPresetId;
+  ambientColors: [string, string, string];
+}): ResolvedKineticDesign {
+  const { activeTextClip, activeFxClip, presetId, ambientColors } = params;
+  const pTxt = activeTextClip?.params ?? {};
+  const pFx = activeFxClip?.params ?? {};
+  const isTechPreset = presetId === "dark-ui-code" || presetId === "win95-bitmap";
+
+  const rawBg = pTxt.designBgStyle ?? pFx.designBgStyle;
+  const bgStyle: BundleBgStyle =
+    rawBg === "organic-wash" ||
+    rawBg === "editorial-grain" ||
+    rawBg === "brutalist-sweep" ||
+    rawBg === "terminal-matrix"
+      ? rawBg
+      : isTechPreset
+        ? "terminal-matrix"
+        : "organic-wash";
+
+  const rawGrid = pTxt.designShowGrid ?? pFx.designShowGrid;
+  const showGrid = typeof rawGrid === "boolean" ? rawGrid : isTechPreset;
+
+  const rawMarks = pTxt.designShowCornerMarks ?? pFx.designShowCornerMarks;
+  const showCornerMarks = typeof rawMarks === "boolean" ? rawMarks : isTechPreset;
+
+  const rawTrn = pTxt.designTransition ?? pFx.designTransition;
+  const transition: BundleTransitionStyle =
+    rawTrn === "mask-slide" ||
+    rawTrn === "hard-cut-flash" ||
+    rawTrn === "soft-dissolve" ||
+    rawTrn === "typewriter-snap"
+      ? rawTrn
+      : isTechPreset
+        ? "typewriter-snap"
+        : "soft-dissolve";
+
+  const rawCurve = pTxt.designMotionCurve ?? pFx.designMotionCurve;
+  const motionCurve: BundleMotionCurve =
+    rawCurve === "editorial-ease" || rawCurve === "snappy-spring" || rawCurve === "linear-type"
+      ? rawCurve
+      : isTechPreset
+        ? "linear-type"
+        : "editorial-ease";
+
+  const rawGround = pTxt.designGroundHex ?? pFx.designGroundHex;
+  const groundHex =
+    typeof rawGround === "string" && /^#([0-9a-f]{6})$/i.test(rawGround.trim())
+      ? rawGround.trim()
+      : "#0B0D10";
+
+  const rawWash = pTxt.designSecondaryWashHex ?? pFx.designSecondaryWashHex;
+  const secondaryWashHex =
+    typeof rawWash === "string" && /^#([0-9a-f]{6})$/i.test(rawWash.trim())
+      ? rawWash.trim()
+      : ambientColors[1];
+
+  return {
+    bgStyle,
+    showGrid,
+    showCornerMarks,
+    transition,
+    motionCurve,
+    groundHex,
+    secondaryWashHex,
+  };
+}
+
+const radialGlowSpriteCache = new Map<string, HTMLCanvasElement>();
+function getRadialGlowSprite(primaryHex: string, secondaryHex?: string): HTMLCanvasElement | null {
+  if (typeof document === "undefined") return null;
+  const key = `${primaryHex.toUpperCase()}_${(secondaryHex ?? "").toUpperCase()}`;
+  const cached = radialGlowSpriteCache.get(key);
+  if (cached) return cached;
+  if (radialGlowSpriteCache.size > 48) radialGlowSpriteCache.clear();
+
+  const size = 256;
+  const sprite = document.createElement("canvas");
+  sprite.width = size;
+  sprite.height = size;
+  const sctx = sprite.getContext("2d");
+  if (!sctx) return null;
+
+  const r = size / 2;
+  const grad = sctx.createRadialGradient(r, r, 0, r, r, r);
+  grad.addColorStop(0, hexToRgba(primaryHex, 1));
+  if (secondaryHex) {
+    grad.addColorStop(0.5, hexToRgba(secondaryHex, 0.45));
+  }
+  grad.addColorStop(1, "rgba(0,0,0,0)");
+  sctx.fillStyle = grad;
+  sctx.fillRect(0, 0, size, size);
+  radialGlowSpriteCache.set(key, sprite);
+  return sprite;
+}
+
+const grainPatternCache = new WeakMap<
+  CanvasRenderingContext2D,
+  WeakMap<HTMLCanvasElement, CanvasPattern>
+>();
+function getCachedGrainPattern(
+  ctx: CanvasRenderingContext2D,
+  grainTile: HTMLCanvasElement
+): CanvasPattern | null {
+  let byTile = grainPatternCache.get(ctx);
+  if (!byTile) {
+    byTile = new WeakMap();
+    grainPatternCache.set(ctx, byTile);
+  }
+  let pattern = byTile.get(grainTile);
+  if (!pattern) {
+    const created = ctx.createPattern(grainTile, "repeat");
+    if (!created) return null;
+    byTile.set(grainTile, created);
+    pattern = created;
+  }
+  return pattern;
+}
+
+function drawGlowSprite(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  radius: number,
+  alpha: number,
+  primaryHex: string,
+  secondaryHex?: string
+): void {
+  if (alpha <= 0.005 || radius <= 0) return;
+  const sprite = getRadialGlowSprite(primaryHex, secondaryHex);
+  if (sprite) {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+    ctx.drawImage(sprite, cx - radius, cy - radius, radius * 2, radius * 2);
+    ctx.restore();
+    return;
+  }
+  const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, radius);
+  grad.addColorStop(0, hexToRgba(primaryHex, alpha));
+  if (secondaryHex) {
+    grad.addColorStop(0.5, hexToRgba(secondaryHex, alpha * 0.45));
+  }
+  grad.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.fillStyle = grad;
+  ctx.fillRect(cx - radius, cy - radius, radius * 2, radius * 2);
+}
+
 export interface KineticPolarityColors {
   bgHex: string;
   glowPrimaryHex: string;
@@ -863,21 +1115,36 @@ export function resolvePureKineticPolarityColors(params: {
   baseAccentHex: string;
   ambientColors: [string, string, string];
   flashStrength: number;
+  groundHex?: string;
+  secondaryWashHex?: string;
 }): KineticPolarityColors {
-  const { baseFillHex, baseAccentHex, ambientColors, flashStrength } = params;
-  const darkBase = lerpHexColor("#0A0C10", ambientColors[0], 0.22);
+  const {
+    baseFillHex,
+    baseAccentHex,
+    ambientColors,
+    flashStrength,
+    groundHex,
+    secondaryWashHex,
+  } = params;
+  const cleanGround =
+    groundHex && /^#([0-9a-f]{6})$/i.test(groundHex.trim()) ? groundHex.trim() : "#0A0C10";
+  const darkBase = lerpHexColor(cleanGround, ambientColors[0], 0.16);
   const safeLightFg = /^#([0-9a-f]{6})$/i.test(baseFillHex.trim()) ? baseFillHex : "#F4EFE6";
   const safeAccent = /^#([0-9a-f]{6})$/i.test(baseAccentHex.trim()) ? baseAccentHex : ambientColors[2];
+  const washHex =
+    secondaryWashHex && /^#([0-9a-f]{6})$/i.test(secondaryWashHex.trim())
+      ? secondaryWashHex.trim()
+      : ambientColors[1];
   const flashLightSurface = lerpHexColor("#F5F1E8", safeLightFg, 0.35);
   const flashDarkInk = lerpHexColor("#090B10", ambientColors[0], 0.14);
 
   return {
     bgHex: lerpHexColor(darkBase, flashLightSurface, flashStrength),
     glowPrimaryHex: lerpHexColor(safeAccent, flashDarkInk, flashStrength * 0.55),
-    glowSecondaryHex: lerpHexColor(ambientColors[1], safeAccent, flashStrength * 0.45),
+    glowSecondaryHex: lerpHexColor(washHex, safeAccent, flashStrength * 0.45),
     fgHex: lerpHexColor(safeLightFg, flashDarkInk, flashStrength),
     accentHex: lerpHexColor(safeAccent, flashDarkInk, flashStrength * 0.72),
-    gridAlpha: 0.075 + flashStrength * 0.05,
+    gridAlpha: 0.065 + flashStrength * 0.045,
     inverted: flashStrength > 0.08,
     flashStrength,
   };
@@ -893,6 +1160,7 @@ export function resolveKineticClipInfo(
   total: number;
   accentWordIndex: number;
   isDropFlash: boolean;
+  isEndTag: boolean;
 } {
   const rawComp =
     clip.kineticMeta?.composition ??
@@ -924,13 +1192,17 @@ export function resolveKineticClipInfo(
   const isDropFlash = Boolean(
     clip.kineticMeta?.isDropFlash ?? clip.params.kineticDropFlash === true
   );
+  const isEndTag = Boolean(
+    clip.kineticMeta?.isEndTag ?? clip.params.kineticIsEndTag === true
+  );
 
-  return { composition, index, total, accentWordIndex, isDropFlash };
+  return { composition, index, total, accentWordIndex, isDropFlash, isEndTag };
 }
 
 /**
- * Shared Pure Kinetic backdrop (Mode 1): deep preset base + drifting radial glow + beat ring
- * with polarity inversion support.
+ * Shared Pure Kinetic backdrop (Mode 1): uses cached offscreen glow sprites & distinct
+ * BundleDesignSystem bgStyle layers (organic-wash, editorial-grain, brutalist-sweep, terminal-matrix)
+ * with beat micro-scale (1.00 -> 1.018) and polarity inversion support.
  */
 export function drawPureKineticBackdrop(params: {
   ctx: CanvasRenderingContext2D;
@@ -940,8 +1212,18 @@ export function drawPureKineticBackdrop(params: {
   colors: KineticPolarityColors;
   beatPulse: number;
   beatRingProgress: number | null;
+  bgStyle?: BundleBgStyle;
 }): void {
-  const { ctx, w, h, playheadMs, colors, beatPulse, beatRingProgress } = params;
+  const {
+    ctx,
+    w,
+    h,
+    playheadMs,
+    colors,
+    beatPulse,
+    beatRingProgress,
+    bgStyle = "organic-wash",
+  } = params;
   const t = playheadMs / 1000;
   const maxDim = Math.max(w, h);
   const minDim = Math.min(w, h);
@@ -949,27 +1231,104 @@ export function drawPureKineticBackdrop(params: {
   ctx.fillStyle = colors.bgHex;
   ctx.fillRect(0, 0, w, h);
 
-  const x1 = w * (0.28 + Math.sin(t * 0.32) * 0.2);
-  const y1 = h * (0.3 + Math.cos(t * 0.27) * 0.18);
-  const g1 = ctx.createRadialGradient(x1, y1, 0, x1, y1, maxDim * (0.62 + beatPulse * 0.1));
-  g1.addColorStop(0, hexToRgba(colors.glowPrimaryHex, colors.inverted ? 0.14 : 0.2 + beatPulse * 0.14));
-  g1.addColorStop(0.5, hexToRgba(colors.glowSecondaryHex, colors.inverted ? 0.06 : 0.1));
-  g1.addColorStop(1, "rgba(0,0,0,0)");
-  ctx.fillStyle = g1;
-  ctx.fillRect(0, 0, w, h);
+  ctx.save();
+  const microScale = 1 + beatPulse * 0.018;
+  if (microScale > 1.001) {
+    ctx.translate(w * 0.5, h * 0.5);
+    ctx.scale(microScale, microScale);
+    ctx.translate(-w * 0.5, -h * 0.5);
+  }
 
-  const x2 = w * (0.76 + Math.cos(t * 0.23) * 0.16);
-  const y2 = h * (0.72 + Math.sin(t * 0.35) * 0.16);
-  const g2 = ctx.createRadialGradient(x2, y2, 0, x2, y2, maxDim * 0.56);
-  g2.addColorStop(0, hexToRgba(colors.glowSecondaryHex, colors.inverted ? 0.1 : 0.16 + beatPulse * 0.08));
-  g2.addColorStop(1, "rgba(0,0,0,0)");
-  ctx.fillStyle = g2;
-  ctx.fillRect(0, 0, w, h);
+  if (bgStyle === "brutalist-sweep") {
+    // Bold dynamic angular accent sweep + high-contrast spotlight
+    const sweepShift = Math.sin(t * 0.55) * 0.14;
+    ctx.save();
+    ctx.translate(w * 0.5, h * (0.48 + sweepShift));
+    ctx.rotate(-0.24 + Math.sin(t * 0.35) * 0.05);
+    ctx.fillStyle = hexToRgba(
+      colors.glowPrimaryHex,
+      colors.inverted ? 0.08 : 0.12 + beatPulse * 0.09
+    );
+    ctx.fillRect(-maxDim, -h * 0.16, maxDim * 2, h * 0.32);
+    ctx.restore();
 
-  if (beatRingProgress !== null && beatRingProgress >= 0 && beatRingProgress <= 1) {
+    const x1 = w * (0.25 + Math.sin(t * 0.42) * 0.22);
+    const y1 = h * (0.28 + Math.cos(t * 0.36) * 0.16);
+    drawGlowSprite(
+      ctx,
+      x1,
+      y1,
+      maxDim * (0.58 + beatPulse * 0.1),
+      colors.inverted ? 0.14 : 0.24 + beatPulse * 0.16,
+      colors.glowPrimaryHex,
+      colors.glowSecondaryHex
+    );
+  } else if (bgStyle === "editorial-grain") {
+    // Clean split-tone atmospheric wash + restrained horizon glow
+    drawGlowSprite(
+      ctx,
+      w * 0.5,
+      h * (0.24 + Math.sin(t * 0.22) * 0.08),
+      maxDim * 0.68,
+      colors.inverted ? 0.1 : 0.16 + beatPulse * 0.1,
+      colors.glowSecondaryHex
+    );
+    drawGlowSprite(
+      ctx,
+      w * (0.68 + Math.cos(t * 0.2) * 0.14),
+      h * 0.78,
+      maxDim * 0.54,
+      colors.inverted ? 0.08 : 0.14 + beatPulse * 0.08,
+      colors.glowPrimaryHex
+    );
+  } else if (bgStyle === "terminal-matrix") {
+    // Tight centered CRT/terminal glow orb
+    drawGlowSprite(
+      ctx,
+      w * 0.5,
+      h * (0.48 + Math.sin(t * 0.3) * 0.06),
+      maxDim * (0.56 + beatPulse * 0.08),
+      colors.inverted ? 0.11 : 0.18 + beatPulse * 0.11,
+      colors.glowSecondaryHex,
+      colors.glowPrimaryHex
+    );
+  } else {
+    // "organic-wash": lush slow-drifting dual radial blobs
+    const x1 = w * (0.28 + Math.sin(t * 0.32) * 0.2);
+    const y1 = h * (0.3 + Math.cos(t * 0.27) * 0.18);
+    drawGlowSprite(
+      ctx,
+      x1,
+      y1,
+      maxDim * (0.64 + beatPulse * 0.1),
+      colors.inverted ? 0.14 : 0.22 + beatPulse * 0.14,
+      colors.glowPrimaryHex,
+      colors.glowSecondaryHex
+    );
+
+    const x2 = w * (0.76 + Math.cos(t * 0.23) * 0.16);
+    const y2 = h * (0.72 + Math.sin(t * 0.35) * 0.16);
+    drawGlowSprite(
+      ctx,
+      x2,
+      y2,
+      maxDim * 0.56,
+      colors.inverted ? 0.1 : 0.18 + beatPulse * 0.08,
+      colors.glowSecondaryHex
+    );
+  }
+
+  ctx.restore();
+
+  if (
+    (bgStyle === "brutalist-sweep" || bgStyle === "terminal-matrix") &&
+    beatRingProgress !== null &&
+    beatRingProgress >= 0 &&
+    beatRingProgress <= 1
+  ) {
     const ease = 1 - Math.pow(1 - beatRingProgress, 2.2);
     const radius = minDim * (0.16 + ease * 0.44);
-    const alpha = (1 - beatRingProgress) * (colors.inverted ? 0.24 : 0.2);
+    const alpha = (1 - beatRingProgress) * (colors.inverted ? 0.2 : 0.16);
     ctx.save();
     ctx.strokeStyle = hexToRgba(colors.accentHex, alpha);
     ctx.lineWidth = Math.max(1, minDim * 0.0025);
@@ -982,7 +1341,8 @@ export function drawPureKineticBackdrop(params: {
 
 /**
  * Shared Layer 2 Architectural Graphics (1.4x-1.9x parallax):
- * faint editorial gridlines, minimal corner "+" registration marks, and crisp corner index stamp.
+ * Grid lines and corner "+" crosshairs are strictly gated by `showGrid` / `showCornerMarks`
+ * (default false on editorial/music packs; true only on tech/UI packs).
  */
 export function drawPureKineticArchitecture(params: {
   ctx: CanvasRenderingContext2D;
@@ -995,6 +1355,9 @@ export function drawPureKineticArchitecture(params: {
   parallaxX: number;
   parallaxY: number;
   indexStamp?: string | null;
+  showGrid?: boolean;
+  showCornerMarks?: boolean;
+  isEndTag?: boolean;
 }): void {
   const {
     ctx,
@@ -1007,89 +1370,94 @@ export function drawPureKineticArchitecture(params: {
     parallaxX,
     parallaxY,
     indexStamp,
+    showGrid = false,
+    showCornerMarks = false,
+    isEndTag = false,
   } = params;
 
   const t = playheadMs / 1000;
-  const lineAlpha = Math.max(0.055, Math.min(0.11, colors.gridAlpha));
+  const lineAlpha = Math.max(0.045, Math.min(0.095, colors.gridAlpha));
   const strokeColor = hexToRgba(colors.fgHex, lineAlpha);
-  const markColor = hexToRgba(colors.fgHex, colors.inverted ? 0.44 : 0.34);
-
-  // Subtle parallaxed editorial gridlines (0.06-0.09 opacity)
-  ctx.save();
-  ctx.strokeStyle = strokeColor;
-  ctx.lineWidth = Math.max(1, w / 720);
-
-  const gxShift = ((parallaxX % (w * 0.25)) + w * 0.25) % (w * 0.25);
-  const gyShift = ((parallaxY % (h * 0.2)) + h * 0.2) % (h * 0.2);
-
-  for (let i = 1; i <= 3; i++) {
-    const x = Math.round(w * (i * 0.25) + gxShift * 0.45) + 0.5;
-    ctx.beginPath();
-    ctx.moveTo(x, h * 0.04);
-    ctx.lineTo(x, h * 0.96);
-    ctx.stroke();
-  }
-  for (let j = 1; j <= 4; j++) {
-    const y = Math.round(h * (j * 0.2) + gyShift * 0.45) + 0.5;
-    ctx.beginPath();
-    ctx.moveTo(w * 0.05, y);
-    ctx.lineTo(w * 0.95, y);
-    ctx.stroke();
-  }
-
-  // Minimal corner "+" registration marks inside safe portrait frame
+  const markColor = hexToRgba(colors.fgHex, colors.inverted ? 0.4 : 0.28);
   const insetX = Math.round(w * 0.065);
   const insetY = Math.round(h * 0.048);
   const arm = Math.max(4, Math.round(Math.min(w, h) * 0.014));
-  ctx.strokeStyle = markColor;
-  ctx.lineWidth = Math.max(1, Math.round(w / 620));
-  const corners: Array<[number, number]> = [
-    [insetX, insetY],
-    [w - insetX, insetY],
-    [insetX, h - insetY - Math.round(h * 0.015)],
-    [w - insetX, h - insetY - Math.round(h * 0.015)],
-  ];
-  for (const [cx, cy] of corners) {
-    ctx.beginPath();
-    ctx.moveTo(cx - arm, cy);
-    ctx.lineTo(cx + arm, cy);
-    ctx.moveTo(cx, cy - arm);
-    ctx.lineTo(cx, cy + arm);
-    ctx.stroke();
+
+  ctx.save();
+  if (showGrid) {
+    ctx.strokeStyle = strokeColor;
+    ctx.lineWidth = Math.max(1, w / 720);
+
+    const gxShift = ((parallaxX % (w * 0.25)) + w * 0.25) % (w * 0.25);
+    const gyShift = ((parallaxY % (h * 0.2)) + h * 0.2) % (h * 0.2);
+
+    for (let i = 1; i <= 3; i++) {
+      const x = Math.round(w * (i * 0.25) + gxShift * 0.45) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(x, h * 0.04);
+      ctx.lineTo(x, h * 0.96);
+      ctx.stroke();
+    }
+    for (let j = 1; j <= 4; j++) {
+      const y = Math.round(h * (j * 0.2) + gyShift * 0.45) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(w * 0.05, y);
+      ctx.lineTo(w * 0.95, y);
+      ctx.stroke();
+    }
   }
 
-  // Crisp corner index stamp ("01 / 08")
-  if (indexStamp) {
+  if (showCornerMarks) {
+    ctx.strokeStyle = markColor;
+    ctx.lineWidth = Math.max(1, Math.round(w / 620));
+    const corners: Array<[number, number]> = [
+      [insetX, insetY],
+      [w - insetX, insetY],
+      [insetX, h - insetY - Math.round(h * 0.015)],
+      [w - insetX, h - insetY - Math.round(h * 0.015)],
+    ];
+    for (const [cx, cy] of corners) {
+      ctx.beginPath();
+      ctx.moveTo(cx - arm, cy);
+      ctx.lineTo(cx + arm, cy);
+      ctx.moveTo(cx, cy - arm);
+      ctx.lineTo(cx, cy + arm);
+      ctx.stroke();
+    }
+  }
+
+  // Crisp corner index stamp ("01 / 08"), omitted on quiet song-title end-tags
+  if (indexStamp && !isEndTag) {
     const stampSize = Math.max(9, Math.round(Math.min(w, h) * 0.022));
     ctx.font = `500 ${stampSize}px "IBM Plex Mono", ui-monospace, Menlo, monospace`;
     setCanvasLetterSpacing(ctx, `${(stampSize * 0.12).toFixed(1)}px`);
-    ctx.fillStyle = hexToRgba(colors.fgHex, colors.inverted ? 0.72 : 0.62);
+    ctx.fillStyle = hexToRgba(colors.fgHex, colors.inverted ? 0.68 : 0.52);
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
-    ctx.fillText(indexStamp, w - insetX - arm * 1.8, insetY);
+    const rightMargin = showCornerMarks ? insetX + arm * 1.8 : insetX;
+    ctx.fillText(indexStamp, w - rightMargin, insetY);
   }
   ctx.restore();
 
-  // Animated tactile film grain
+  // Animated tactile film grain via cached CanvasPattern (zero per-frame allocation)
   if (grainTile && grainIntensity > 0.01) {
-    ctx.save();
-    ctx.globalAlpha = Math.min(0.24, Math.max(0.05, grainIntensity * 0.9));
-    const offsetX = (((Math.floor((Math.sin(t * 37) * 0.5 + 0.5) * 64) - Math.round(parallaxX)) % 96) + 96) % 96;
-    const offsetY = (((Math.floor((Math.cos(t * 29) * 0.5 + 0.5) * 64) - Math.round(parallaxY)) % 96) + 96) % 96;
-    const pattern = ctx.createPattern(grainTile, "repeat");
+    const pattern = getCachedGrainPattern(ctx, grainTile);
     if (pattern) {
+      ctx.save();
+      ctx.globalAlpha = Math.min(0.24, Math.max(0.05, grainIntensity * 0.9));
+      const offsetX = (((Math.floor((Math.sin(t * 37) * 0.5 + 0.5) * 64) - Math.round(parallaxX)) % 96) + 96) % 96;
+      const offsetY = (((Math.floor((Math.cos(t * 29) * 0.5 + 0.5) * 64) - Math.round(parallaxY)) % 96) + 96) % 96;
       ctx.translate(-offsetX, -offsetY);
       ctx.fillStyle = pattern;
       ctx.fillRect(0, 0, w + 96, h + 96);
+      ctx.restore();
     }
-    ctx.restore();
   }
 }
 
 /**
  * Shared procedural editorial backdrop renderer used by both TimelinePreview and videoExporter.
- * Renders drifting multi-stop ambient glows, floating bokeh/dust particles, beat-synced
- * brightness breathe + expanding ring glow, and animated film grain.
+ * Uses cached offscreen glow sprites & cached grain pattern for smooth 30fps export.
  */
 export function drawProceduralBackdrop(params: {
   ctx: CanvasRenderingContext2D;
@@ -1119,63 +1487,42 @@ export function drawProceduralBackdrop(params: {
   const maxDim = Math.max(w, h);
   const minDim = Math.min(w, h);
 
-  // Subtle deep atmospheric vertical wash (alive, never flat black)
-  const bgWash = ctx.createLinearGradient(0, 0, w * 0.4, h);
-  bgWash.addColorStop(0, hexToRgba(baseColor, 0.92));
-  bgWash.addColorStop(0.5, "#10141C");
-  bgWash.addColorStop(1, hexToRgba(midColor, 0.52));
-  ctx.fillStyle = bgWash;
+  ctx.fillStyle = "#10141C";
   ctx.fillRect(0, 0, w, h);
 
-  // Drifting ambient orb 1 (accent glow)
-  const x1 = w * (0.28 + Math.sin(t * 0.36) * 0.24);
-  const y1 = h * (0.3 + Math.cos(t * 0.29) * 0.2);
-  const r1 = maxDim * (0.64 + beatPulse * 0.14);
-  const g1 = ctx.createRadialGradient(x1, y1, 0, x1, y1, r1);
-  g1.addColorStop(0, hexToRgba(accentColor, 0.36 + beatPulse * 0.22));
-  g1.addColorStop(0.45, hexToRgba(midColor, 0.24 + beatPulse * 0.1));
-  g1.addColorStop(1, "rgba(16,20,28,0)");
-  ctx.fillStyle = g1;
-  ctx.fillRect(0, 0, w, h);
+  drawGlowSprite(
+    ctx,
+    w * (0.28 + Math.sin(t * 0.36) * 0.24),
+    h * (0.3 + Math.cos(t * 0.29) * 0.2),
+    maxDim * (0.64 + beatPulse * 0.14),
+    0.36 + beatPulse * 0.22,
+    accentColor,
+    midColor
+  );
 
-  // Drifting ambient orb 2 (base luminous counter-balance)
-  const x2 = w * (0.74 + Math.cos(t * 0.27) * 0.2);
-  const y2 = h * (0.72 + Math.sin(t * 0.41) * 0.19);
-  const r2 = maxDim * (0.62 + beatPulse * 0.12);
-  const g2 = ctx.createRadialGradient(x2, y2, 0, x2, y2, r2);
-  g2.addColorStop(0, hexToRgba(baseColor, 0.48 + beatPulse * 0.14));
-  g2.addColorStop(0.52, hexToRgba(accentColor, 0.12 + beatPulse * 0.08));
-  g2.addColorStop(1, "rgba(16,20,28,0)");
-  ctx.fillStyle = g2;
-  ctx.fillRect(0, 0, w, h);
+  drawGlowSprite(
+    ctx,
+    w * (0.74 + Math.cos(t * 0.27) * 0.2),
+    h * (0.72 + Math.sin(t * 0.41) * 0.19),
+    maxDim * (0.62 + beatPulse * 0.12),
+    0.46 + beatPulse * 0.14,
+    baseColor,
+    accentColor
+  );
 
-  // Drifting ambient orb 3 (soft mid-horizon ribbon glow)
-  const x3 = w * (0.5 + Math.sin(t * 0.19 + 1.4) * 0.3);
-  const y3 = h * (0.52 + Math.cos(t * 0.23 + 0.8) * 0.16);
-  const r3 = maxDim * 0.5;
-  const g3 = ctx.createRadialGradient(x3, y3, 0, x3, y3, r3);
-  g3.addColorStop(0, hexToRgba(midColor, 0.32 + beatPulse * 0.1));
-  g3.addColorStop(1, "rgba(16,20,28,0)");
-  ctx.fillStyle = g3;
-  ctx.fillRect(0, 0, w, h);
+  drawGlowSprite(
+    ctx,
+    w * (0.5 + Math.sin(t * 0.19 + 1.4) * 0.3),
+    h * (0.52 + Math.cos(t * 0.23 + 0.8) * 0.16),
+    maxDim * 0.5,
+    0.3 + beatPulse * 0.1,
+    midColor
+  );
 
-  // Subtle brightness breathe on beats
   if (beatPulse > 0.03) {
-    const gPulse = ctx.createRadialGradient(
-      w * 0.5,
-      h * 0.5,
-      0,
-      w * 0.5,
-      h * 0.5,
-      maxDim * 0.58
-    );
-    gPulse.addColorStop(0, hexToRgba(accentColor, beatPulse * 0.22));
-    gPulse.addColorStop(1, "rgba(0,0,0,0)");
-    ctx.fillStyle = gPulse;
-    ctx.fillRect(0, 0, w, h);
+    drawGlowSprite(ctx, w * 0.5, h * 0.5, maxDim * 0.58, beatPulse * 0.22, accentColor);
   }
 
-  // Faint expanding beat-synced ring glow
   if (beatRingProgress !== null && beatRingProgress >= 0 && beatRingProgress <= 1) {
     const ease = 1 - Math.pow(1 - beatRingProgress, 2.4);
     const ringRadius = minDim * (0.14 + ease * 0.42);
@@ -1189,7 +1536,6 @@ export function drawProceduralBackdrop(params: {
     ctx.restore();
   }
 
-  // Floating subtle dust / bokeh particles
   const paletteCycle = [accentColor, "#F5EFE2", midColor];
   for (let i = 0; i < SHARED_BOKEH_PARTICLES.length; i++) {
     const p = SHARED_BOKEH_PARTICLES[i];
@@ -1200,37 +1546,27 @@ export function drawProceduralBackdrop(params: {
     const radius = Math.max(1.2, minDim * p.radiusRatio * (1 + beatPulse * 0.25));
     const col = paletteCycle[p.paletteIndex];
     const alpha = Math.min(0.42, p.alpha + beatPulse * 0.09);
-
-    const gBokeh = ctx.createRadialGradient(cx, cy, 0, cx, cy, radius * 2.2);
-    gBokeh.addColorStop(0, hexToRgba(col, alpha));
-    gBokeh.addColorStop(0.5, hexToRgba(col, alpha * 0.35));
-    gBokeh.addColorStop(1, "rgba(0,0,0,0)");
-    ctx.fillStyle = gBokeh;
-    ctx.beginPath();
-    ctx.arc(cx, cy, radius * 2.2, 0, Math.PI * 2);
-    ctx.fill();
+    drawGlowSprite(ctx, cx, cy, radius * 2.2, alpha, col);
   }
 
-  // Animated film grain overlay
   if (grainTile && grainIntensity > 0.01) {
-    ctx.save();
-    ctx.globalAlpha = Math.min(0.42, Math.max(0.08, grainIntensity * 1.45));
-    const offsetX = Math.floor((Math.sin(t * 37) * 0.5 + 0.5) * 64);
-    const offsetY = Math.floor((Math.cos(t * 29) * 0.5 + 0.5) * 64);
-    const pattern = ctx.createPattern(grainTile, "repeat");
+    const pattern = getCachedGrainPattern(ctx, grainTile);
     if (pattern) {
+      ctx.save();
+      ctx.globalAlpha = Math.min(0.42, Math.max(0.08, grainIntensity * 1.45));
+      const offsetX = Math.floor((Math.sin(t * 37) * 0.5 + 0.5) * 64);
+      const offsetY = Math.floor((Math.cos(t * 29) * 0.5 + 0.5) * 64);
       ctx.translate(-offsetX, -offsetY);
       ctx.fillStyle = pattern;
       ctx.fillRect(0, 0, w + 96, h + 96);
+      ctx.restore();
     }
-    ctx.restore();
   }
 }
 
 /**
  * Shared midground Atmosphere Layer (Layer 2) rendered OVER both B-roll photos/videos
- * and procedural backdrops at 1.9x parallax drift: floating bokeh dust, soft light-leak
- * flare, and subtle animated film grain.
+ * and procedural backdrops at 1.9x parallax drift using cached sprites & grain patterns.
  */
 export function drawAtmosphereOverlay(params: {
   ctx: CanvasRenderingContext2D;
@@ -1262,31 +1598,25 @@ export function drawAtmosphereOverlay(params: {
   const maxDim = Math.max(w, h);
   const minDim = Math.min(w, h);
 
-  // Soft diagonal light-leak flare drifting with Layer 2 parallax (1.9x foreground depth)
   ctx.save();
   ctx.globalCompositeOperation = "screen";
   const flareX = w * (0.2 + Math.sin(t * 0.28) * 0.14) + parallaxX * 1.15;
   const flareY = h * (0.24 + Math.cos(t * 0.21) * 0.12) + parallaxY * 1.15;
-  const flareR = maxDim * (0.48 + beatPulse * 0.1);
-  const gFlare = ctx.createRadialGradient(flareX, flareY, 0, flareX, flareY, flareR);
-  gFlare.addColorStop(0, hexToRgba(accentColor, 0.19 + beatPulse * 0.1));
-  gFlare.addColorStop(0.5, hexToRgba(midColor, 0.08 + beatPulse * 0.05));
-  gFlare.addColorStop(1, "rgba(0,0,0,0)");
-  ctx.fillStyle = gFlare;
-  ctx.fillRect(0, 0, w, h);
+  drawGlowSprite(
+    ctx,
+    flareX,
+    flareY,
+    maxDim * (0.48 + beatPulse * 0.1),
+    0.19 + beatPulse * 0.1,
+    accentColor,
+    midColor
+  );
 
-  // Secondary warm edge leak opposite corner
   const flare2X = w * (0.86 + Math.cos(t * 0.23) * 0.08) + parallaxX * 0.85;
   const flare2Y = h * (0.78 + Math.sin(t * 0.26) * 0.1) + parallaxY * 0.85;
-  const flare2R = maxDim * 0.42;
-  const gFlare2 = ctx.createRadialGradient(flare2X, flare2Y, 0, flare2X, flare2Y, flare2R);
-  gFlare2.addColorStop(0, hexToRgba("#F5EFE2", 0.09 + beatPulse * 0.07));
-  gFlare2.addColorStop(1, "rgba(0,0,0,0)");
-  ctx.fillStyle = gFlare2;
-  ctx.fillRect(0, 0, w, h);
+  drawGlowSprite(ctx, flare2X, flare2Y, maxDim * 0.42, 0.09 + beatPulse * 0.07, "#F5EFE2");
   ctx.restore();
 
-  // Foreground floating bokeh dust particles offset by Layer 2 parallax (wrap cleanly)
   const paletteCycle = [accentColor, "#F5EFE2", midColor];
   for (let i = 0; i < SHARED_BOKEH_PARTICLES.length; i++) {
     const p = SHARED_BOKEH_PARTICLES[i];
@@ -1300,30 +1630,21 @@ export function drawAtmosphereOverlay(params: {
     const radius = Math.max(1.6, minDim * p.radiusRatio * (1.15 + beatPulse * 0.3));
     const col = paletteCycle[p.paletteIndex];
     const alpha = Math.min(0.46, p.alpha * 1.15 + beatPulse * 0.1);
-
-    const gBokeh = ctx.createRadialGradient(cx, cy, 0, cx, cy, radius * 2.4);
-    gBokeh.addColorStop(0, hexToRgba(col, alpha));
-    gBokeh.addColorStop(0.45, hexToRgba(col, alpha * 0.38));
-    gBokeh.addColorStop(1, "rgba(0,0,0,0)");
-    ctx.fillStyle = gBokeh;
-    ctx.beginPath();
-    ctx.arc(cx, cy, radius * 2.4, 0, Math.PI * 2);
-    ctx.fill();
+    drawGlowSprite(ctx, cx, cy, radius * 2.4, alpha, col);
   }
 
-  // Subtle animated film grain moving with Layer 2 drift
   if (grainTile && grainIntensity > 0.01) {
-    ctx.save();
-    ctx.globalAlpha = Math.min(0.32, Math.max(0.06, grainIntensity * 1.15));
-    const offsetX = (((Math.floor((Math.sin(t * 37) * 0.5 + 0.5) * 64) - Math.round(parallaxX)) % 96) + 96) % 96;
-    const offsetY = (((Math.floor((Math.cos(t * 29) * 0.5 + 0.5) * 64) - Math.round(parallaxY)) % 96) + 96) % 96;
-    const pattern = ctx.createPattern(grainTile, "repeat");
+    const pattern = getCachedGrainPattern(ctx, grainTile);
     if (pattern) {
+      ctx.save();
+      ctx.globalAlpha = Math.min(0.32, Math.max(0.06, grainIntensity * 1.15));
+      const offsetX = (((Math.floor((Math.sin(t * 37) * 0.5 + 0.5) * 64) - Math.round(parallaxX)) % 96) + 96) % 96;
+      const offsetY = (((Math.floor((Math.cos(t * 29) * 0.5 + 0.5) * 64) - Math.round(parallaxY)) % 96) + 96) % 96;
       ctx.translate(-offsetX, -offsetY);
       ctx.fillStyle = pattern;
       ctx.fillRect(0, 0, w + 96, h + 96);
+      ctx.restore();
     }
-    ctx.restore();
   }
 }
 
@@ -1814,6 +2135,12 @@ function drawExportFrame(params: {
     String(referenceTextClip?.params.presetId ?? referenceTextClip?.params.typographyStyle ?? refTpl?.name ?? ""),
     String(referenceTextClip?.params.fontFamilyGuess ?? refTpl?.params.fontFamilyGuess ?? "")
   );
+  const kineticDesign = resolveKineticDesignFromClips({
+    activeTextClip: referenceTextClip,
+    activeFxClip: activeFilter,
+    presetId: refPreset.id,
+    ambientColors,
+  });
   const dropFlash = isPureKinetic
     ? computeDropFlashPolarity(allTextClips, playheadMs)
     : { flashStrength: 0, inverted: false };
@@ -1828,6 +2155,8 @@ function drawExportFrame(params: {
         : refPreset.accentHex,
     ambientColors,
     flashStrength: dropFlash.flashStrength,
+    groundHex: kineticDesign.groundHex,
+    secondaryWashHex: kineticDesign.secondaryWashHex,
   });
 
   // Base fill
@@ -1847,6 +2176,7 @@ function drawExportFrame(params: {
       colors: kineticPolarityColors,
       beatPulse,
       beatRingProgress,
+      bgStyle: kineticDesign.bgStyle,
     });
   } else {
     ctx.save();
@@ -1872,20 +2202,12 @@ function drawExportFrame(params: {
     if (chosenMedia instanceof HTMLImageElement) {
       drawImageCover(ctx, chosenMedia, w, h);
       if (beatPulse > 0.04) {
-        const gTint = ctx.createRadialGradient(w * 0.5, h * 0.5, 0, w * 0.5, h * 0.5, Math.max(w, h) * 0.62);
-        gTint.addColorStop(0, hexToRgba(ambientColors[2], beatPulse * 0.16));
-        gTint.addColorStop(1, "rgba(0,0,0,0)");
-        ctx.fillStyle = gTint;
-        ctx.fillRect(0, 0, w, h);
+        drawGlowSprite(ctx, w * 0.5, h * 0.5, Math.max(w, h) * 0.62, beatPulse * 0.16, ambientColors[2]);
       }
     } else if (chosenMedia instanceof HTMLVideoElement && chosenMedia.readyState >= 2) {
       drawImageCover(ctx, chosenMedia, w, h);
       if (beatPulse > 0.04) {
-        const gTint = ctx.createRadialGradient(w * 0.5, h * 0.5, 0, w * 0.5, h * 0.5, Math.max(w, h) * 0.62);
-        gTint.addColorStop(0, hexToRgba(ambientColors[2], beatPulse * 0.16));
-        gTint.addColorStop(1, "rgba(0,0,0,0)");
-        ctx.fillStyle = gTint;
-        ctx.fillRect(0, 0, w, h);
+        drawGlowSprite(ctx, w * 0.5, h * 0.5, Math.max(w, h) * 0.62, beatPulse * 0.16, ambientColors[2]);
       }
     } else {
       drawProceduralBackdrop({
@@ -1924,6 +2246,9 @@ function drawExportFrame(params: {
       parallaxX: parallax.atmosphere.xPx,
       parallaxY: parallax.atmosphere.yPx,
       indexStamp: activeInfo ? formatKineticIndexStamp(activeInfo.index, activeInfo.total) : null,
+      showGrid: kineticDesign.showGrid,
+      showCornerMarks: kineticDesign.showCornerMarks,
+      isEndTag: activeInfo?.isEndTag ?? false,
     });
   } else {
     drawAtmosphereOverlay({
@@ -2038,7 +2363,14 @@ function drawExportFrame(params: {
       const isLeftComp =
         kineticInfo?.composition === "left-rule" || kineticInfo?.composition === "corner-stack";
       const blockMaxWidth = isPureKinetic
-        ? w * (kineticInfo?.composition === "left-rule" ? 0.73 : isLeftComp ? 0.75 : 0.78)
+        ? w *
+          (kineticInfo?.composition === "left-rule"
+            ? 0.73
+            : kineticInfo?.composition === "split-wipe"
+              ? 0.72
+              : isLeftComp
+                ? 0.75
+                : 0.78)
         : maxTextWidth;
 
       const tplScale = tpl ? Number(tpl.params.relativeScale) : NaN;
@@ -2104,7 +2436,14 @@ function drawExportFrame(params: {
           : preset.accentHex;
       const colorHex = isPureKinetic ? kineticPolarityColors.fgHex : baseColorHex;
       const accentHex = isPureKinetic ? kineticPolarityColors.accentHex : baseAccentHex;
-      const kinetic = computeKineticTextMotion(playheadMs, clip.startMs, clip.endMs, beatMarkers);
+      const kinetic = computeKineticTextMotion(
+        playheadMs,
+        clip.startMs,
+        clip.endMs,
+        beatMarkers,
+        kineticDesign.motionCurve,
+        kineticDesign.transition
+      );
 
       return {
         clip,
@@ -2187,23 +2526,35 @@ function drawExportFrame(params: {
       const allBlockWords = wordsPerLine.flat();
       const totalWords = Math.max(1, allBlockWords.length);
 
-      // Pure Kinetic Composition Underlays (ghost-depth word, split-wipe bar, left-rule hairline, corner-stack stamp)
+      // Pure Kinetic Composition Underlays (ghost-depth word, split-wipe bar, left-rule hairline, end-tag accent rule)
       if (isPureKinetic && blk.kineticInfo) {
         const enterRatio = Math.max(0, Math.min(1, kinetic.elapsedMs / Math.min(360, kinetic.durationMs * 0.45)));
         const enterEase = 1 - Math.pow(1 - enterRatio, 3);
         const exitRem = Math.max(0, kinetic.durationMs - kinetic.elapsedMs);
         const exitRatio = exitRem < 240 ? exitRem / 240 : 1;
 
-        if (comp === "ghost-depth" && allBlockWords.length > 0) {
+        if (blk.kineticInfo.isEndTag) {
+          const ruleW = Math.round(w * 0.16 * Math.max(0, Math.min(1, enterEase * exitRatio)));
+          ctx.save();
+          ctx.globalAlpha = kinetic.opacity * 0.65;
+          ctx.fillStyle = blk.accentHex;
+          ctx.fillRect(
+            w * 0.5 - ruleW * 0.5,
+            centerY - blockHeight * 0.5 - Math.round(h * 0.024),
+            ruleW,
+            Math.max(1.5, Math.round(h * 0.002))
+          );
+          ctx.restore();
+        } else if (comp === "ghost-depth" && allBlockWords.length > 0) {
           const ghostWord =
             allBlockWords[Math.abs(blk.kineticInfo.accentWordIndex) % allBlockWords.length] ??
             allBlockWords[0];
           const ghostSize = Math.round(Math.min(h * 0.23, blk.fontSizePx * 2.85));
           ctx.save();
-          ctx.globalAlpha = kinetic.opacity * 0.085;
+          ctx.globalAlpha = kinetic.opacity * 0.048;
           ctx.translate(
             w / 2 - parallax.text.xPx * 1.4 - kinetic.swayXPx * 2.4,
-            centerY - parallax.text.yPx * 0.9
+            centerY - parallax.text.yPx * 0.9 - Math.round(blk.fontSizePx * 0.42)
           );
           ctx.font = `${preset.italic ? "italic " : ""}${preset.weight} ${ghostSize}px ${buildPresetFontStack(preset)}`;
           ctx.textAlign = "center";
@@ -2213,15 +2564,15 @@ function drawExportFrame(params: {
           ctx.restore();
         } else if (comp === "split-wipe") {
           const wipeFactor = Math.max(0, Math.min(1, enterEase * exitRatio));
-          const barPadY = Math.round(h * 0.022);
+          const barPadY = Math.round(h * 0.026);
           const barH = blockHeight + barPadY * 2;
           const barTop = centerY + parallax.text.yPx + kinetic.swayYPx - barH / 2;
-          const barW = w * 0.88 * wipeFactor;
-          const barLeft = w * 0.06;
+          const barW = w * 0.93 * wipeFactor;
+          const barLeft = w * 0.035;
           ctx.save();
-          ctx.fillStyle = hexToRgba(blk.accentHex, (kineticPolarityColors.inverted ? 0.14 : 0.18) * kinetic.opacity);
+          ctx.fillStyle = hexToRgba(blk.accentHex, (kineticPolarityColors.inverted ? 0.14 : 0.16) * kinetic.opacity);
           ctx.fillRect(barLeft, barTop, barW, barH);
-          ctx.fillStyle = hexToRgba(blk.accentHex, 0.58 * kinetic.opacity);
+          ctx.fillStyle = hexToRgba(blk.accentHex, 0.55 * kinetic.opacity);
           ctx.fillRect(barLeft, barTop, barW, Math.max(1.5, h * 0.002));
           ctx.fillRect(barLeft, barTop + barH - Math.max(1.5, h * 0.002), barW, Math.max(1.5, h * 0.002));
           ctx.restore();
@@ -2376,8 +2727,12 @@ function drawExportFrame(params: {
             measureSpace: measureCanvasSpace,
           });
 
-          // Ensure line never clips outside frame width when tracking spreads
-          const maxLineSpan = isLeftComp ? w - anchorX - w * 0.06 : w * 0.88;
+          // Ensure line never clips outside frame width when tracking spreads (tighter for split-wipe)
+          const maxLineSpan = isLeftComp
+            ? w - anchorX - w * 0.06
+            : comp === "split-wipe"
+              ? w * 0.80
+              : w * 0.88;
           const fitScale =
             laidOut.totalWidthPx > maxLineSpan && laidOut.totalWidthPx > 0
               ? maxLineSpan / laidOut.totalWidthPx
@@ -2402,7 +2757,9 @@ function drawExportFrame(params: {
               kinetic.elapsedMs,
               globalWordIdx,
               totalWords,
-              kinetic.durationMs
+              kinetic.durationMs,
+              kineticDesign.motionCurve,
+              kineticDesign.transition
             );
             globalWordIdx++;
             if (entry.opacity <= 0.01) continue;
@@ -2525,6 +2882,7 @@ export async function exportTimelineVideo(options: ExportTimelineOptions): Promi
   let audioCtx: AudioContext | null = null;
   let audioSource: AudioBufferSourceNode | null = null;
   let silentKeepaliveSource: AudioBufferSourceNode | null = null;
+  let exportAudioMasterGain: GainNode | null = null;
   let audioDest: MediaStreamAudioDestinationNode | null = null;
   let cleanupExportSfx: (() => void) | null = null;
   let hasAudio = false;
@@ -2537,12 +2895,7 @@ export async function exportTimelineVideo(options: ExportTimelineOptions): Promi
   let tailTimerId = 0;
   let cleanupRan = false;
 
-  const stopResources = () => {
-    if (cleanupRan) return;
-    cleanupRan = true;
-    if (rafId) cancelAnimationFrame(rafId);
-    if (timerId) window.clearTimeout(timerId);
-    if (tailTimerId) window.clearTimeout(tailTimerId);
+  const stopAudioNodes = () => {
     try {
       cleanupExportSfx?.();
     } catch {
@@ -2566,11 +2919,37 @@ export async function exportTimelineVideo(options: ExportTimelineOptions): Promi
     } catch {
       // Already stopped
     }
+    audioSource = null;
     try {
-      if (audioDest) audioDest.disconnect();
+      exportAudioMasterGain?.disconnect();
     } catch {
       // Ignore disconnect errors
     }
+    exportAudioMasterGain = null;
+    try {
+      if (audioDest) {
+        audioDest.stream.getAudioTracks().forEach((t) => {
+          try {
+            t.stop();
+          } catch {
+            // Ignore track stop errors
+          }
+        });
+        audioDest.disconnect();
+      }
+    } catch {
+      // Ignore disconnect errors
+    }
+    audioDest = null;
+  };
+
+  const stopResources = () => {
+    if (cleanupRan) return;
+    cleanupRan = true;
+    if (rafId) cancelAnimationFrame(rafId);
+    if (timerId) window.clearTimeout(timerId);
+    if (tailTimerId) window.clearTimeout(tailTimerId);
+    stopAudioNodes();
     if (audioCtx && audioCtx.state !== "closed") {
       void audioCtx.close().catch(() => {});
     }
@@ -2674,6 +3053,9 @@ export async function exportTimelineVideo(options: ExportTimelineOptions): Promi
         try {
           audioCtx = new AudioCtxCtor();
           audioDest = audioCtx.createMediaStreamDestination();
+          exportAudioMasterGain = audioCtx.createGain();
+          exportAudioMasterGain.gain.setValueAtTime(1, audioCtx.currentTime);
+          exportAudioMasterGain.connect(audioDest);
 
           if (wantsSong && options.sessionSongUrl) {
             try {
@@ -2682,7 +3064,7 @@ export async function exportTimelineVideo(options: ExportTimelineOptions): Promi
               const decoded = await audioCtx.decodeAudioData(buf.slice(0));
               audioSource = audioCtx.createBufferSource();
               audioSource.buffer = decoded;
-              audioSource.connect(audioDest);
+              audioSource.connect(exportAudioMasterGain);
             } catch {
               audioSource = null;
               songDecodeFailed = true;
@@ -2739,6 +3121,8 @@ export async function exportTimelineVideo(options: ExportTimelineOptions): Promi
     }
     await Promise.all(fontLoads);
 
+    // Pre-warm grain pattern & frame 0 offscreen sprites before starting MediaRecorder
+    getCachedGrainPattern(ctx, grainTile);
     drawExportFrame({
       ctx,
       w: preset.width,
@@ -2755,9 +3139,22 @@ export async function exportTimelineVideo(options: ExportTimelineOptions): Promi
       rawMediaByAssetId,
       trackLabel,
       showTitleHud: Boolean(options.showTitleHud),
+      disablePerWordBlur: true,
     });
 
-    canvasStream = canvas.captureStream(EXPORT_FPS);
+    // Prefer manual frame push (captureStream(0) + requestFrame() per frame) so Chromium encodes at steady ~30fps
+    let supportsManualRequestFrame = false;
+    canvasStream = canvas.captureStream(0);
+    const probeVideoTrack = canvasStream.getVideoTracks()[0] as
+      | (MediaStreamTrack & { requestFrame?: () => void })
+      | undefined;
+    if (probeVideoTrack && typeof probeVideoTrack.requestFrame === "function") {
+      supportsManualRequestFrame = true;
+    } else {
+      canvasStream.getTracks().forEach((track) => track.stop());
+      canvasStream = canvas.captureStream(EXPORT_FPS);
+    }
+
     const tracks: MediaStreamTrack[] = [...canvasStream.getVideoTracks()];
     if (hasAudio && audioDest) {
       tracks.push(...audioDest.stream.getAudioTracks());
@@ -2865,8 +3262,20 @@ export async function exportTimelineVideo(options: ExportTimelineOptions): Promi
     }
 
     recorder.start(250);
-    // Keep Web Audio clock continuous for the full export window so MP4 muxers never truncate on silence
-    if (hasAudio && audioCtx && audioDest) {
+    const targetDurSec = range.durationMs / 1000;
+    const audioStartTime = audioCtx ? audioCtx.currentTime : 0;
+
+    if (hasAudio && audioCtx && exportAudioMasterGain && targetDurSec > 0.05) {
+      try {
+        exportAudioMasterGain.gain.setValueAtTime(1, audioStartTime + Math.max(0, targetDurSec - 0.03));
+        exportAudioMasterGain.gain.linearRampToValueAtTime(0, audioStartTime + targetDurSec);
+      } catch {
+        // Ignore gain ramp errors
+      }
+    }
+
+    // Keep Web Audio clock continuous for exact targetDurSec, stopping sample-accurately on end
+    if (hasAudio && audioCtx && exportAudioMasterGain) {
       try {
         const silentBuf = audioCtx.createBuffer(1, audioCtx.sampleRate, audioCtx.sampleRate);
         const silentSrc = audioCtx.createBufferSource();
@@ -2875,8 +3284,9 @@ export async function exportTimelineVideo(options: ExportTimelineOptions): Promi
         const zeroGain = audioCtx.createGain();
         zeroGain.gain.value = 0;
         silentSrc.connect(zeroGain);
-        zeroGain.connect(audioDest);
-        silentSrc.start(0);
+        zeroGain.connect(exportAudioMasterGain);
+        silentSrc.start(audioStartTime);
+        silentSrc.stop(audioStartTime + targetDurSec);
         silentKeepaliveSource = silentSrc;
       } catch {
         // Ignore silent keepalive creation failure
@@ -2890,15 +3300,16 @@ export async function exportTimelineVideo(options: ExportTimelineOptions): Promi
       if (remainingSec < 0.05) {
         audioWarning = `Song ended before this export offset (${formatExportClock(Math.round(startOffsetSec * 1000))} past ${formatExportClock(Math.round(audioSource.buffer.duration * 1000))} track end) — exporting video without song audio.`;
       } else {
-        if (remainingSec + 0.25 < range.durationMs / 1000) {
-          audioWarning = `Song audio ends ${remainingSec.toFixed(1)}s into this ${(range.durationMs / 1000).toFixed(1)}s export — remainder continues silently.`;
+        if (remainingSec + 0.25 < targetDurSec) {
+          audioWarning = `Song audio ends ${remainingSec.toFixed(1)}s into this ${targetDurSec.toFixed(1)}s export — remainder continues silently.`;
         }
-        const playDurSec = Math.min(range.durationMs / 1000, remainingSec);
-        audioSource.start(0, startOffsetSec, playDurSec);
+        const playDurSec = Math.min(targetDurSec, remainingSec);
+        audioSource.start(audioStartTime, startOffsetSec, playDurSec);
+        audioSource.stop(audioStartTime + playDurSec);
       }
     }
-    if (hasAudio && audioCtx && audioDest && exportSfxCues.length > 0) {
-      cleanupExportSfx = sfxEngine.scheduleExportSfxToDestination(audioCtx, audioDest, exportSfxCues);
+    if (hasAudio && audioCtx && exportAudioMasterGain && exportSfxCues.length > 0) {
+      cleanupExportSfx = sfxEngine.scheduleExportSfxToDestination(audioCtx, exportAudioMasterGain, exportSfxCues);
     }
 
     const startedAt = performance.now();
@@ -2906,10 +3317,16 @@ export async function exportTimelineVideo(options: ExportTimelineOptions): Promi
     let lastDrawAt = -frameIntervalMs;
     let lastActiveClipId: string | null = null;
     let finishedLoop = false;
-    let disableHeavyBlur = false;
     const canvasVideoTrack = canvasStream?.getVideoTracks()[0] as
       | (MediaStreamTrack & { requestFrame?: () => void })
       | undefined;
+    if (supportsManualRequestFrame) {
+      try {
+        canvasVideoTrack?.requestFrame?.();
+      } catch {
+        // Ignore frame 0 request quirk
+      }
+    }
 
     const tick = () => {
       if (rafId) {
@@ -3007,7 +3424,6 @@ export async function exportTimelineVideo(options: ExportTimelineOptions): Promi
           }
         }
 
-        const drawStart = performance.now();
         drawExportFrame({
           ctx,
           w: preset.width,
@@ -3024,12 +3440,9 @@ export async function exportTimelineVideo(options: ExportTimelineOptions): Promi
           rawMediaByAssetId,
           trackLabel,
           showTitleHud: Boolean(options.showTitleHud),
-          disablePerWordBlur: disableHeavyBlur,
+          disablePerWordBlur: true,
         });
-        if (!disableHeavyBlur && performance.now() - drawStart > 28) {
-          disableHeavyBlur = true;
-        }
-        if (reachedEnd) {
+        if (supportsManualRequestFrame || reachedEnd) {
           try {
             canvasVideoTrack?.requestFrame?.();
           } catch {
@@ -3046,17 +3459,19 @@ export async function exportTimelineVideo(options: ExportTimelineOptions): Promi
 
       if (reachedEnd) {
         finishedLoop = true;
+        // Stop audio tracks right at target end so audio duration never overhangs video
+        stopAudioNodes();
         tailTimerId = window.setTimeout(() => {
           actualMeasuredDurationMs = Math.round(performance.now() - startedAt);
           if (recorder && recorder.state !== "inactive") {
             recorder.stop();
           }
-        }, 180);
+        }, 30);
         return;
       }
 
       rafId = requestAnimationFrame(tick);
-      timerId = window.setTimeout(tick, Math.ceil(frameIntervalMs * 2));
+      timerId = window.setTimeout(tick, Math.ceil(frameIntervalMs));
     };
 
     rafId = requestAnimationFrame(tick);
