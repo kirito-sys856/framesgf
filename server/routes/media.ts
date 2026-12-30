@@ -856,9 +856,15 @@ export async function handleMediaProxy(req: Request, res: Response): Promise<voi
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), PROXY_TIMEOUT_MS);
 
+  let activeStream: Readable | null = null;
+  let streaming = false;
+
   const onClose = () => {
     if (!res.writableEnded) {
       controller.abort();
+      if (activeStream && !activeStream.destroyed) {
+        activeStream.destroy();
+      }
     }
   };
   res.on("close", onClose);
@@ -941,13 +947,30 @@ export async function handleMediaProxy(req: Request, res: Response): Promise<voi
     }
 
     const nodeStream = Readable.fromWeb(upstream.body as unknown as NodeWebReadableStream);
-    nodeStream.on("error", () => {
+    activeStream = nodeStream;
+    streaming = true;
+
+    const cleanup = () => {
+      res.off("close", onClose);
+      res.off("finish", cleanup);
+      res.off("close", cleanup);
+      nodeStream.off("end", cleanup);
+      nodeStream.off("error", onStreamError);
+    };
+
+    const onStreamError = () => {
+      cleanup();
       if (!res.headersSent) {
         res.status(502).end();
       } else {
         res.destroy();
       }
-    });
+    };
+
+    nodeStream.on("error", onStreamError);
+    nodeStream.on("end", cleanup);
+    res.on("finish", cleanup);
+    res.on("close", cleanup);
     nodeStream.pipe(res);
   } catch (err) {
     clearTimeout(timer);
@@ -959,7 +982,9 @@ export async function handleMediaProxy(req: Request, res: Response): Promise<voi
       }
     }
   } finally {
-    res.off("close", onClose);
+    if (!streaming) {
+      res.off("close", onClose);
+    }
   }
 }
 

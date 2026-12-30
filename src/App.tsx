@@ -293,7 +293,7 @@ export default function App() {
   const [storageWarnings, setStorageWarnings] = useState<
     Partial<
       Record<
-        "vault" | "timeline" | "skills" | "swipe" | "plans",
+        "vault" | "timeline" | "skills" | "swipe" | "plans" | "voice",
         { kind: "warn" | "quota"; message: string }
       >
     >
@@ -378,7 +378,21 @@ export default function App() {
   }, [swipeEntries]);
 
   useEffect(() => {
-    saveVoiceProfile(voiceProfile);
+    const res = saveVoiceProfile(voiceProfile);
+    setStorageWarnings((prev) => {
+      const next = { ...prev };
+      if (!res.ok) {
+        next.voice = {
+          kind: "quota",
+          message:
+            res.error ??
+            "Browser storage is full while saving Voice Profile. Export your Vault JSON immediately.",
+        };
+      } else {
+        delete next.voice;
+      }
+      return next;
+    });
   }, [voiceProfile]);
 
   useEffect(() => {
